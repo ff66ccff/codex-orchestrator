@@ -1,85 +1,85 @@
-# codex-orchestrator MCP Plugin
+# codex-orchestrator MCP 插件
 
 [![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
 
-Zero-dependency MCP server exposing the **Route A** `codex app-server --listen stdio://` JSON-RPC orchestration API alongside read-only SQLite fleet observation.
+零依赖的 MCP 服务器，通过 stdio 暴露 **Route A** `codex app-server --listen stdio://` 的 JSON-RPC 编排接口，并结合只读 SQLite 提供统一的 Codex 线程/任务状态观测能力。
 
-- **Zero external dependencies**: pure Node.js (v24+ recommended, uses built-in `node:sqlite`).
-- **Safe by default**: defaults to `read-only` sandbox, blocks `danger-full-access` unless enabled, and avoids colliding with active external Codex Desktop threads.
-- **Fully configurable via environment variables**: no hardcoded workspace paths, private model names, provider limits, or project-specific path rules.
+- **零外部依赖**：纯 Node.js 实现（推荐 v24+，使用内置 `node:sqlite`）。
+- **默认安全**：默认 `read-only` 沙箱，未显式开启时禁止 `danger-full-access`，并通过只读 SQLite 检测避免与正在运行中的外部 Codex Desktop 线程冲突。
+- **完全参数化**：不硬编码工作区路径、私有模型名、供应商限流或项目专属路径规则，所有策略与超时均可通过环境变量配置。
 
-## Quick Start
+## 快速开始
 
-1. Copy this folder into your MCP client's plugin directory (for example `<workspace>/.agents/plugins/codex-orchestrator/`).
-2. Copy `mcp_config.example.json` to `mcp_config.json`.
-3. Update `args` to point to your `server.mjs` path and set `CODEX_MCP_WORKSPACE_ROOT` (plus any optional policy/timeout env vars below).
+1. 克隆本仓库或解压 Release 中的 `codex-orchestrator.zip`，将目录放到 MCP 客户端的插件目录中（例如 `<workspace>/.agents/plugins/codex-orchestrator/`）。
+2. 将 `mcp_config.example.json` 复制为 `mcp_config.json`。
+3. 修改 `args` 中的 `server.mjs` 路径，并按需设置 `CODEX_MCP_WORKSPACE_ROOT` 及下列环境变量。
 
-## Configuration (Environment Variables)
+## 环境变量配置
 
-### Paths & Runtime
+### 路径与运行时
 
-| Env Var | Default | Purpose |
+| 环境变量 | 默认值 | 说明 |
 |---|---|---|
-| `CODEX_BIN` | auto-detect | Explicit path to `codex` / `codex.exe` binary |
-| `CODEX_HOME` | `~/.codex` | Codex data directory containing SQLite state files |
-| `CODEX_MCP_WORKSPACE_ROOT` | `process.cwd()` | Default `cwd` for spawned threads/commands and `workspace` bucket |
-| `CODEX_MCP_MODEL_CATALOG_PATH` | `""` (disabled) | Optional JSON model catalog file path (absolute or relative to `CODEX_HOME`) used when `preferCache=true` or as fallback |
-| `CODEX_MCP_CWD_BUCKETS` | `""` | Optional `label=substring,label2=substring2` (or JSON object) for `codex_fleet_status` `cwd` grouping |
+| `CODEX_BIN` | 自动探测 | 显式指定 `codex` / `codex.exe` 可执行文件路径 |
+| `CODEX_HOME` | `~/.codex` | Codex 数据目录（包含 SQLite 状态数据库） |
+| `CODEX_MCP_WORKSPACE_ROOT` | `process.cwd()` | 新建线程/执行命令的默认 `cwd`，以及 `workspace` 分桶基准路径 |
+| `CODEX_MCP_MODEL_CATALOG_PATH` | `""`（禁用） | 可选的 JSON 模型目录文件路径（绝对路径或相对 `CODEX_HOME`），用于 `preferCache=true` 或 `model/list` 失败时的回退 |
+| `CODEX_MCP_CWD_BUCKETS` | `""` | 可选的 `cwd` 分桶规则，支持 `label=substring,label2=substring2` 或 JSON 对象，供 `codex_fleet_status` 使用 |
 
-### Thread & Turn Defaults
+### 线程与回合默认值
 
-| Env Var | Default | Purpose |
+| 环境变量 | 默认值 | 说明 |
 |---|---|---|
-| `CODEX_MCP_DEFAULT_MODEL` | `""` (Codex default) | Default model ID for spawned threads; when empty, `model` is omitted so Codex chooses its default |
-| `CODEX_MCP_DEFAULT_SANDBOX` | `read-only` | Default sandbox (`read-only`, `workspace-write`, `danger-full-access`) |
-| `CODEX_MCP_DEFAULT_APPROVAL_POLICY` | `never` | Default approval policy (`never`, `on-request`, `untrusted`) |
-| `CODEX_MCP_ALLOW_PROVIDER_MODEL_FALLBACK` | `0` | Allow provider model fallback (`1` to enable) |
-| `CODEX_MCP_EXPERIMENTAL_API` | `1` | Request `capabilities.experimentalApi` during `initialize` (`0` to disable) |
+| `CODEX_MCP_DEFAULT_MODEL` | `""`（沿用 Codex 默认） | 新建线程的默认模型 ID；留空时不传 `model` 字段，交由 Codex 自行选择默认模型 |
+| `CODEX_MCP_DEFAULT_SANDBOX` | `read-only` | 默认沙箱模式（`read-only`、`workspace-write`、`danger-full-access`） |
+| `CODEX_MCP_DEFAULT_APPROVAL_POLICY` | `never` | 默认审批策略（`never`、`on-request`、`untrusted`） |
+| `CODEX_MCP_ALLOW_PROVIDER_MODEL_FALLBACK` | `0` | 是否允许供应商模型回退（设为 `1` 开启） |
+| `CODEX_MCP_EXPERIMENTAL_API` | `1` | 初始化时是否请求 `capabilities.experimentalApi`（设为 `0` 关闭） |
 
-### Concurrency, Policies & Guardrails
+### 并发控制、策略与安全护栏
 
-| Env Var | Default | Purpose |
+| 环境变量 | 默认值 | 说明 |
 |---|---|---|
-| `CODEX_MCP_MAX_CONCURRENCY` | `16` | Max concurrent active managed turns |
-| `CODEX_MCP_MODEL_CONCURRENCY_LIMITS` | `""` | Optional per-prefix active-turn caps, e.g. `provider-a/=2,provider-b/=4` or JSON `{"provider-a/":2}` |
-| `CODEX_MCP_BLOCKED_MODEL_PATTERNS` | `""` | Optional comma-separated substrings or regexes (`/pattern/i`) to block specific models |
-| `CODEX_MCP_PROTECTED_PATHS` | `""` | Optional comma-separated substrings or regexes (`/pattern/i`) blocked under write sandboxes |
-| `CODEX_MCP_WARN_WORKSPACE_ROOT_WRITE` | `1` | Emit a warning when write-mode `cwd` equals `CODEX_MCP_WORKSPACE_ROOT` (`0` to disable) |
-| `CODEX_MCP_ALLOW_DANGEROUS_SANDBOX` | `0` | Allow `danger-full-access` sandbox (`1` to enable) |
-| `CODEX_MCP_EXTERNAL_ACTIVE_MINUTES` | `10` | Window (minutes) to classify unfinished SQLite turns as likely active externally |
-| `CODEX_MCP_DEFAULT_WINDOW_MINUTES` | `15` | Default lookback window (minutes) for `codex_fleet_status` |
+| `CODEX_MCP_MAX_CONCURRENCY` | `16` | 本 MCP 进程托管的最大并发活跃回合数 |
+| `CODEX_MCP_MODEL_CONCURRENCY_LIMITS` | `""` | 可选的按模型前缀并发上限，如 `provider-a/=2,provider-b/=4` 或 JSON `{"provider-a/":2}`（前缀大小写不敏感；设为 `0` 可禁用该前缀） |
+| `CODEX_MCP_BLOCKED_MODEL_PATTERNS` | `""` | 可选的逗号分隔禁用模型规则，支持子串匹配或正则（`/pattern/i`） |
+| `CODEX_MCP_PROTECTED_PATHS` | `""` | 可选的逗号分隔受保护路径规则（子串或 `/pattern/i`），在写沙箱下拒绝写入 |
+| `CODEX_MCP_WARN_WORKSPACE_ROOT_WRITE` | `1` | 写模式下若 `cwd` 等于 `CODEX_MCP_WORKSPACE_ROOT` 是否输出警告（设为 `0` 关闭） |
+| `CODEX_MCP_ALLOW_DANGEROUS_SANDBOX` | `0` | 是否允许 `danger-full-access` 沙箱（设为 `1` 开启） |
+| `CODEX_MCP_EXTERNAL_ACTIVE_MINUTES` | `10` | 将 SQLite 中未完成回合判定为“外部活跃”的时间窗口（分钟） |
+| `CODEX_MCP_DEFAULT_WINDOW_MINUTES` | `15` | `codex_fleet_status` 默认统计回溯窗口（分钟） |
 
-### Timeouts & Buffer Limits
+### 超时与缓冲区限制
 
-| Env Var | Default | Purpose |
+| 环境变量 | 默认值 | 说明 |
 |---|---|---|
-| `CODEX_MCP_INIT_TIMEOUT_MS` | `20000` | `initialize` RPC timeout (ms) |
-| `CODEX_MCP_RPC_TIMEOUT_MS` | `60000` | Default JSON-RPC request timeout (ms) |
-| `CODEX_MCP_DEFAULT_WAIT_MS` | `90000` | Default `wait=true` timeout for turns (ms) |
-| `CODEX_MCP_MAX_WAIT_MS` | `300000` | Maximum `wait=true` timeout for turns (ms) |
-| `CODEX_MCP_DEFAULT_EVENT_WAIT_MS` | `30000` | Default timeout for `codex_wait_events` (ms) |
-| `CODEX_MCP_MAX_EVENT_WAIT_MS` | `120000` | Maximum timeout for `codex_wait_events` (ms) |
-| `CODEX_MCP_DEFAULT_EXEC_TIMEOUT_MS` | `30000` | Default timeout for `codex_command_exec` (ms) |
-| `CODEX_MCP_MAX_EVENTS` | `500` | Buffered notification ring size |
-| `CODEX_MCP_MAX_STDERR_LINES` | `80` | Max stderr lines retained in memory |
-| `CODEX_MCP_MAX_TEXT_STORE` | `32768` | Max characters stored for agent messages and command output |
-| `CODEX_MCP_MAX_TEXT_EVENT` | `4000` | Max characters included in buffered event summaries |
+| `CODEX_MCP_INIT_TIMEOUT_MS` | `20000` | `initialize` 握手超时时间（毫秒） |
+| `CODEX_MCP_RPC_TIMEOUT_MS` | `60000` | 默认 JSON-RPC 请求超时时间（毫秒） |
+| `CODEX_MCP_DEFAULT_WAIT_MS` | `90000` | 回合 `wait=true` 默认等待超时（毫秒） |
+| `CODEX_MCP_MAX_WAIT_MS` | `300000` | 回合 `wait=true` 最大等待超时（毫秒） |
+| `CODEX_MCP_DEFAULT_EVENT_WAIT_MS` | `30000` | `codex_wait_events` 默认超时（毫秒） |
+| `CODEX_MCP_MAX_EVENT_WAIT_MS` | `120000` | `codex_wait_events` 最大超时（毫秒） |
+| `CODEX_MCP_DEFAULT_EXEC_TIMEOUT_MS` | `30000` | `codex_command_exec` 默认超时（毫秒） |
+| `CODEX_MCP_MAX_EVENTS` | `500` | 内存事件环形缓冲区大小 |
+| `CODEX_MCP_MAX_STDERR_LINES` | `80` | 保留的 stderr 日志最大行数 |
+| `CODEX_MCP_MAX_TEXT_STORE` | `32768` | 存储的 Agent 消息与命令输出最大字符数 |
+| `CODEX_MCP_MAX_TEXT_EVENT` | `4000` | 事件摘要中包含的最大字符数 |
 
-## Tools (25)
+## 工具列表（25 个）
 
-- **Server & Models**: `codex_server_status`, `codex_server_restart`, `codex_list_models`
-- **Observation (Read-only SQLite + live app-server)**: `codex_fleet_status`, `codex_list_threads`, `codex_read_thread`, `codex_search_threads`
-- **Lifecycle**: `codex_spawn_thread`, `codex_resume_thread`, `codex_fork_thread`, `codex_set_thread_name`, `codex_update_thread_settings`, `codex_compact_thread`, `codex_archive_thread`, `codex_delete_thread`
-- **Turn Control**: `codex_send_turn`, `codex_steer_turn`, `codex_interrupt_turn`
-- **Batch / Reactive / Queue / Goal**: `codex_spawn_batch`, `codex_wait_events`, `codex_queue`, `codex_goal`
-- **Review / Sandbox / Escape Hatch**: `codex_review`, `codex_command_exec`, `codex_raw_rpc`
+- **服务与模型**：`codex_server_status`、`codex_server_restart`、`codex_list_models`
+- **状态观测（只读 SQLite + 实时 app-server）**：`codex_fleet_status`、`codex_list_threads`、`codex_read_thread`、`codex_search_threads`
+- **线程生命周期**：`codex_spawn_thread`、`codex_resume_thread`、`codex_fork_thread`、`codex_set_thread_name`、`codex_update_thread_settings`、`codex_compact_thread`、`codex_archive_thread`、`codex_delete_thread`
+- **回合控制**：`codex_send_turn`、`codex_steer_turn`、`codex_interrupt_turn`
+- **批量 / 事件等待 / 队列 / 目标**：`codex_spawn_batch`、`codex_wait_events`、`codex_queue`、`codex_goal`
+- **审查 / 沙箱命令 / 底层透传**：`codex_review`、`codex_command_exec`、`codex_raw_rpc`
 
-## Important Notes
+## 注意事项
 
-- Never mutate threads actively running in Codex Desktop. State checks read `state_5.sqlite` + `turn_metadata_1.sqlite` in read-only mode (`readOnly: true`) and refuse collisions unless `force=true`.
-- `codex_compact_thread` is explicit-only because some upstream providers may return HTTP 400 on context compaction.
-- On shutdown (stdin close / SIGINT / SIGTERM), the managed `codex` subprocess tree is terminated cleanly (`taskkill /PID <pid> /T /F` on Windows).
+- 请勿直接操作正在 Codex Desktop 中运行中的线程。服务端会以只读模式（`readOnly: true`）检查 `state_5.sqlite` 与 `turn_metadata_1.sqlite`，检测到外部活跃时默认拒绝操作（除非显式传入 `force=true`）。
+- `codex_compact_thread` 仅支持显式手动触发，因为部分上游中转服务在上下文压缩时可能返回 HTTP 400。
+- 服务退出时（stdin 关闭 / `SIGINT` / `SIGTERM`），会干净清理托管的 `codex` 子进程树（Windows 下通过 `taskkill /PID <pid> /T /F` 结束进程树）。
 
-## License
+## 开源协议
 
-Licensed under the [MIT + No Capture License (MITNC-1.1)](LICENSE) (`SPDX-License-Identifier: LicenseRef-MITNC-1.1`). Source-available license; see [the-shop/mitnc](https://github.com/the-shop/mitnc) for details.
+本项目采用 [MIT + No Capture License (MITNC-1.1)](LICENSE)（`SPDX-License-Identifier: LicenseRef-MITNC-1.1`），属于 Source-Available 协议。详情请参阅 [the-shop/mitnc](https://github.com/the-shop/mitnc)。
