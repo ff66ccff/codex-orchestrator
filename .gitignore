@@ -1,0 +1,12 @@
+# Local MCP config (copy from mcp_config.example.json)
+mcp_config.json
+
+# Environment & secrets
+.env
+.env.*
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db
+node_modules/

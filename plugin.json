@@ -1,0 +1,4 @@
+{
+  "name": "codex-orchestrator",
+  "description": "Route A Codex app-server orchestrator MCP server with configurable guardrails and read-only SQLite fleet observation"
+}
