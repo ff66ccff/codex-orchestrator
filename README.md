@@ -5,7 +5,7 @@
 零依赖的 MCP 服务器，通过 stdio 暴露 **Route A** `codex app-server --listen stdio://` 的 JSON-RPC 编排接口，并结合只读 SQLite 提供统一的 Codex 线程/任务状态观测能力。
 
 - **零外部依赖**：纯 Node.js 实现（推荐 v24+，使用内置 `node:sqlite`）。
-- **默认安全**：默认 `read-only` 沙箱，未显式开启时禁止 `danger-full-access`，并通过只读 SQLite 检测避免与正在运行中的外部 Codex Desktop 线程冲突。
+- **Windows 友好默认**：默认 `danger-full-access`，未显式关闭时允许 `danger-full-access`（避免 Codex 在 Windows 下对 `workspace-write`/`read-only` 调用受限令牌沙箱导致串行卡顿）；同时保留可选的受保护路径校验、模型禁用规则和只读 SQLite 外部活跃检测。
 - **完全参数化**：不硬编码工作区路径、私有模型名、供应商限流或项目专属路径规则，所有策略与超时均可通过环境变量配置。
 
 ## 快速开始
@@ -22,7 +22,7 @@
 |---|---|---|
 | `CODEX_BIN` | 自动探测 | 显式指定 `codex` / `codex.exe` 可执行文件路径 |
 | `CODEX_HOME` | `~/.codex` | Codex 数据目录（包含 SQLite 状态数据库） |
-| `CODEX_MCP_WORKSPACE_ROOT` | `process.cwd()` | 新建线程/执行命令的默认 `cwd`，以及 `workspace` 分桶基准路径 |
+| `CODEX_MCP_WORKSPACE_ROOT` | `process.cwd()`（留空自动同步 harness 工作区） | 新建线程/执行命令的默认 `cwd`，以及 `workspace` 分桶基准路径；同时作为 `codex app-server` 子进程的默认 `cwd` 保持与 harness 工作区同步 |
 | `CODEX_MCP_MODEL_CATALOG_PATH` | `""`（禁用） | 可选的 JSON 模型目录文件路径（绝对路径或相对 `CODEX_HOME`），用于 `preferCache=true` 或 `model/list` 失败时的回退 |
 | `CODEX_MCP_CWD_BUCKETS` | `""` | 可选的 `cwd` 分桶规则，支持 `label=substring,label2=substring2` 或 JSON 对象，供 `codex_fleet_status` 使用 |
 
@@ -31,7 +31,7 @@
 | 环境变量 | 默认值 | 说明 |
 |---|---|---|
 | `CODEX_MCP_DEFAULT_MODEL` | `""`（沿用 Codex 默认） | 新建线程的默认模型 ID；留空时不传 `model` 字段，交由 Codex 自行选择默认模型 |
-| `CODEX_MCP_DEFAULT_SANDBOX` | `read-only` | 默认沙箱模式（`read-only`、`workspace-write`、`danger-full-access`） |
+| `CODEX_MCP_DEFAULT_SANDBOX` | `danger-full-access` | 默认沙箱模式（`read-only`、`workspace-write`、`danger-full-access`；Windows 下避免受限令牌沙箱串行） |
 | `CODEX_MCP_DEFAULT_APPROVAL_POLICY` | `never` | 默认审批策略（`never`、`on-request`、`untrusted`） |
 | `CODEX_MCP_ALLOW_PROVIDER_MODEL_FALLBACK` | `0` | 是否允许供应商模型回退（设为 `1` 开启） |
 | `CODEX_MCP_EXPERIMENTAL_API` | `1` | 初始化时是否请求 `capabilities.experimentalApi`（设为 `0` 关闭） |
@@ -45,7 +45,7 @@
 | `CODEX_MCP_BLOCKED_MODEL_PATTERNS` | `""` | 可选的逗号分隔禁用模型规则，支持子串匹配或正则（`/pattern/i`） |
 | `CODEX_MCP_PROTECTED_PATHS` | `""` | 可选的逗号分隔受保护路径规则（子串或 `/pattern/i`），在写沙箱下拒绝写入 |
 | `CODEX_MCP_WARN_WORKSPACE_ROOT_WRITE` | `1` | 写模式下若 `cwd` 等于 `CODEX_MCP_WORKSPACE_ROOT` 是否输出警告（设为 `0` 关闭） |
-| `CODEX_MCP_ALLOW_DANGEROUS_SANDBOX` | `0` | 是否允许 `danger-full-access` 沙箱（设为 `1` 开启） |
+| `CODEX_MCP_ALLOW_DANGEROUS_SANDBOX` | `1` | 是否允许 `danger-full-access` 沙箱（默认允许；设为 `0` 禁用） |
 | `CODEX_MCP_EXTERNAL_ACTIVE_MINUTES` | `10` | 将 SQLite 中未完成回合判定为“外部活跃”的时间窗口（分钟） |
 | `CODEX_MCP_DEFAULT_WINDOW_MINUTES` | `15` | `codex_fleet_status` 默认统计回溯窗口（分钟） |
 

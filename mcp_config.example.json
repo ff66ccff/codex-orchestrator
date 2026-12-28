@@ -6,15 +6,15 @@
         "/path/to/codex-orchestrator/server.mjs"
       ],
       "env": {
-        "CODEX_MCP_WORKSPACE_ROOT": "/path/to/your/workspace",
+        "CODEX_MCP_WORKSPACE_ROOT": "",
         "CODEX_MCP_DEFAULT_MODEL": "",
-        "CODEX_MCP_DEFAULT_SANDBOX": "read-only",
+        "CODEX_MCP_DEFAULT_SANDBOX": "danger-full-access",
         "CODEX_MCP_DEFAULT_APPROVAL_POLICY": "never",
         "CODEX_MCP_MAX_CONCURRENCY": "16",
         "CODEX_MCP_MODEL_CONCURRENCY_LIMITS": "",
         "CODEX_MCP_BLOCKED_MODEL_PATTERNS": "",
         "CODEX_MCP_PROTECTED_PATHS": "",
-        "CODEX_MCP_ALLOW_DANGEROUS_SANDBOX": "0",
+        "CODEX_MCP_ALLOW_DANGEROUS_SANDBOX": "1",
         "CODEX_MCP_ALLOW_PROVIDER_MODEL_FALLBACK": "0",
         "CODEX_MCP_EXTERNAL_ACTIVE_MINUTES": "10",
         "CODEX_MCP_MODEL_CATALOG_PATH": "",
