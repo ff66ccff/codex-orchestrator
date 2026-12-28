@@ -43,6 +43,7 @@
 | `CODEX_MCP_MAX_CONCURRENCY` | `16` | 本 MCP 进程托管的最大并发活跃回合数 |
 | `CODEX_MCP_MODEL_CONCURRENCY_LIMITS` | `""` | 可选的按模型前缀并发上限，如 `provider-a/=2,provider-b/=4` 或 JSON `{"provider-a/":2}`（前缀大小写不敏感；设为 `0` 可禁用该前缀） |
 | `CODEX_MCP_BLOCKED_MODEL_PATTERNS` | `""` | 可选的逗号分隔禁用模型规则，支持子串匹配或正则（`/pattern/i`） |
+| `CODEX_MCP_MODEL_POOLS` | `""` | 可选的自动路由模型池，如 `astra=provider-a/model-1\|provider-a/model-2\|provider-b/model-3;small=...` 或 JSON `{"astra":["...","..."]}`（不同模型共享同一池，见下文“自动路由”） |
 | `CODEX_MCP_PROTECTED_PATHS` | `""` | 可选的逗号分隔受保护路径规则（子串或 `/pattern/i`），在写沙箱下拒绝写入 |
 | `CODEX_MCP_WARN_WORKSPACE_ROOT_WRITE` | `1` | 写模式下若 `cwd` 等于 `CODEX_MCP_WORKSPACE_ROOT` 是否输出警告（设为 `0` 关闭） |
 | `CODEX_MCP_ALLOW_DANGEROUS_SANDBOX` | `1` | 是否允许 `danger-full-access` 沙箱（默认允许；设为 `0` 禁用） |
@@ -71,6 +72,7 @@ MCP 服务器进程内自带一个持久化任务队列引擎（`lib/orchestrato
 
 - `codex_orch_add_tasks` 入队任务（`title` / `prompt` / `model` / `effort` / `cwd` / `name`），`codex_orch_start` 启动、`codex_orch_pause` 暂停。
 - 每轮调度（默认事件等待 15s 超时后触发）按队列顺序从 `pending` 取任务，在 `CODEX_MCP_MODEL_CONCURRENCY_LIMITS`（或 `settings.limits` 覆盖）允许的并发内调用 `codex_spawn_thread`；`settings.targets[provider]` 达到后不再为该 provider 拉新任务。
+- **自动路由（`CODEX_MCP_MODEL_POOLS`）**：把等价模型配成一个池（如 `astra=ccs-ziro/gpt-6-astra|ccs-ziro/gpt-6.3-astra|ccs-key-ruo/gpt-6.3-astra|ccs-api/gpt-6.3-astra`）。入队时 `model` 可写 `pool:astra`（或 `auto` / 留空）——调度器每次派发时实时读取各 provider 的空闲并发（`cap - active`，同时避开冷却中/cap 0/target 已满/被禁用的 provider），把任务路由到池内**当前有空闲槽位**的模型；指定了池内某个具体模型的任务先尝试自身模型，自身 provider 满了就**溢出**到池内其它有空位的模型。路由只发生在**派发新线程那一刻**；一旦线程启动，该会话就固定在这个 provider/model/threadId 上续跑到合格（不换模型、不压缩上下文）。被溢出过的任务会记住 `requestedModel`，`retry` 重新入队时恢复原始模型重新路由；`codex_orch_status` 的 `providers[*].free` 与 `pools` 可查看实时空闲槽位与池配置；`codex_orch_update_settings({pools:{...}})` 可在运行时整体替换池（`{}` 关闭）。
 - 会话一旦打通（rollout 中助手消息 + 工具调用 ≥ 1 轮）就被绑定到该任务，**必须在同一 threadId 上续跑到合格**：回合失败/中断 → 退避后对同一线程 `codex_send_turn`；回合完成但总轮数 < `minRounds`（默认 15）→ 同线程追加复核轮次（`followups`），直到 ≥ `minRounds` 才标记 `qualified`。只有 0 轮就失败的才允许换新线程重试（`maxZeroRoundRetries`，默认 6 次后 `skipped`）。
 - 换 API key 后旧线程续跑报 `invalid_vault_reference` 时自动作废旧线程并为同一任务重开新线程。
 - 状态持久化到 `CODEX_MCP_ORCH_STATE`（默认 `<workspaceRoot>/.codex-orchestrator/state.json`），MCP 重启后自动把 `active` 任务标记为待续跑并用原 threadId 恢复；`running` 标志也被持久化。`CODEX_MCP_ORCH_AUTOSTART=1` 强制启动时开启。
