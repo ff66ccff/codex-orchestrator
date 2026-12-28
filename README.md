@@ -65,7 +65,24 @@
 | `CODEX_MCP_MAX_TEXT_STORE` | `32768` | 存储的 Agent 消息与命令输出最大字符数 |
 | `CODEX_MCP_MAX_TEXT_EVENT` | `4000` | 事件摘要中包含的最大字符数 |
 
-## 工具列表（25 个）
+## 异步任务编排（内置 Orchestrator）
+
+MCP 服务器进程内自带一个持久化任务队列引擎（`lib/orchestrator.mjs`），开启后**自动补发 provider 槽位**，无需外部驱动脚本：
+
+- `codex_orch_add_tasks` 入队任务（`title` / `prompt` / `model` / `effort` / `cwd` / `name`），`codex_orch_start` 启动、`codex_orch_pause` 暂停。
+- 每轮调度（默认事件等待 15s 超时后触发）按队列顺序从 `pending` 取任务，在 `CODEX_MCP_MODEL_CONCURRENCY_LIMITS`（或 `settings.limits` 覆盖）允许的并发内调用 `codex_spawn_thread`；`settings.targets[provider]` 达到后不再为该 provider 拉新任务。
+- 会话一旦打通（rollout 中助手消息 + 工具调用 ≥ 1 轮）就被绑定到该任务，**必须在同一 threadId 上续跑到合格**：回合失败/中断 → 退避后对同一线程 `codex_send_turn`；回合完成但总轮数 < `minRounds`（默认 15）→ 同线程追加复核轮次（`followups`），直到 ≥ `minRounds` 才标记 `qualified`。只有 0 轮就失败的才允许换新线程重试（`maxZeroRoundRetries`，默认 6 次后 `skipped`）。
+- 换 API key 后旧线程续跑报 `invalid_vault_reference` 时自动作废旧线程并为同一任务重开新线程。
+- 状态持久化到 `CODEX_MCP_ORCH_STATE`（默认 `<workspaceRoot>/.codex-orchestrator/state.json`），MCP 重启后自动把 `active` 任务标记为待续跑并用原 threadId 恢复；`running` 标志也被持久化。`CODEX_MCP_ORCH_AUTOSTART=1` 强制启动时开启。
+- 模型可随时用 `codex_orch_status` / `codex_orch_list_tasks` 查看状态，用 `codex_orch_update_task`（`update` / `retry` / `cancel` / `remove` / `interrupt` / `move`）、`codex_orch_update_settings`（`minRounds` / `maxFollowups` / `maxZeroRoundRetries` / `spawnGapMs` / `targets` / `limits` / 提示词模板等）和 `codex_orch_reset` 修改状态；原有的线程级工具（`codex_read_thread` / `codex_send_turn` / `codex_interrupt_turn` 等）继续可用。
+
+| 环境变量 | 默认值 | 说明 |
+|---|---|---|
+| `CODEX_MCP_ORCH_STATE` | `<workspaceRoot>/.codex-orchestrator/state.json` | Orchestrator 状态文件路径 |
+| `CODEX_MCP_ORCH_AUTOSTART` | `0` | 设为 `1` 时 MCP 启动即开启编排循环（否则沿用状态文件里的 `running` 标志） |
+| `CODEX_MCP_PROVIDER_NOTES` | `""` | 追加到 MCP `initialize.instructions` 与相关工具描述中的 provider/会话规则文本 |
+
+## 工具列表（25 + 8 个编排工具）
 
 - **服务与模型**：`codex_server_status`、`codex_server_restart`、`codex_list_models`
 - **状态观测（只读 SQLite + 实时 app-server）**：`codex_fleet_status`、`codex_list_threads`、`codex_read_thread`、`codex_search_threads`
@@ -83,3 +100,4 @@
 ## 开源协议
 
 本项目采用 [MIT + No Capture License (MITNC-1.1)](LICENSE)（`SPDX-License-Identifier: LicenseRef-MITNC-1.1`），属于 Source-Available 协议。详情请参阅 [the-shop/mitnc](https://github.com/the-shop/mitnc)。
+

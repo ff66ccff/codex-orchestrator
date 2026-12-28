@@ -1,13 +1,24 @@
 import readline from 'node:readline';
 import { CodexAppServerClient } from './lib/app-server-client.mjs';
 import { buildTools } from './lib/tools.mjs';
+import { buildProviderInstructions } from './lib/guards.mjs';
+import { Orchestrator } from './lib/orchestrator.mjs';
 
 const SUPPORTED_PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 const SERVER_INFO = { name: 'codex-orchestrator', version: '1.0.0' };
 
 const client = new CodexAppServerClient();
-const tools = buildTools(client);
-const toolMap = new Map(tools.map((t) => [t.name, t]));
+let toolMap = new Map();
+const callTool = (name, args) => {
+  const t = toolMap.get(name);
+  if (!t) throw new Error(`Unknown tool: ${name}`);
+  return t.handler(args || {});
+};
+const orchestrator = new Orchestrator({ client, callTool });
+const tools = buildTools(client, orchestrator);
+toolMap = new Map(tools.map((t) => [t.name, t]));
+if (process.env.CODEX_MCP_ORCH_AUTOSTART === '1') orchestrator.state.running = true;
+orchestrator.attach();
 
 function writeMsg(obj) {
   process.stdout.write(JSON.stringify(obj) + '\n');
@@ -43,12 +54,14 @@ async function handleRequest(msg) {
       const protocolVersion = SUPPORTED_PROTOCOLS.includes(requested)
         ? requested
         : SUPPORTED_PROTOCOLS[1];
+      const instructions = buildProviderInstructions();
       sendResult(id, {
         protocolVersion,
         capabilities: {
           tools: { listChanged: false },
         },
         serverInfo: SERVER_INFO,
+        ...(instructions ? { instructions } : {}),
       });
       return;
     }
@@ -91,6 +104,7 @@ let shuttingDown = false;
 function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
+  try { orchestrator.stop(); } catch {}
   client.close();
 }
 
