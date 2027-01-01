@@ -178,6 +178,29 @@ test('orchestrator persists state and preserves live runtime flags on disk sync'
   }
 });
 
+test('only one orchestrator instance drives a shared state file', async () => {
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), 'codex-orchestrator-lock-'));
+  const stateFile = path.join(tempDir, 'state.json');
+  const client = { seq: 0, waitForEvents: async () => ({ latestSeq: 0, events: [] }) };
+  const options = { stateFile, client, callTool: async () => ({}) };
+  const first = await withEnv({ CODEX_MCP_WORKSPACE_ROOT: tempDir }, async () => new Orchestrator(options));
+  const second = await withEnv({ CODEX_MCP_WORKSPACE_ROOT: tempDir }, async () => new Orchestrator(options));
+  try {
+    first.attach();
+    second.attach();
+    assert.ok(first._lockFile);
+    assert.equal(second._lockFile, undefined);
+
+    second.addTasks([{ title: 'external', prompt: 'sync', model: 'provider/model', cwd: tempDir }]);
+    assert.equal(first._syncFromDiskIfChanged(), true);
+    assert.equal(first.listTasks().total, 1);
+  } finally {
+    await first.stop();
+    await second.stop();
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
 test('server handles initialize and tools/list over stdio without Codex', () => {
   const result = spawnSync(process.execPath, [path.join(rootDir, 'tests', 'server-smoke-helper.mjs')], {
     cwd: rootDir,

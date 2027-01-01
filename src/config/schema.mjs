@@ -236,14 +236,27 @@ export function normalizeConfig(input = {}) {
   orchestrator.targets = normalizeNumericMap(orchestratorSource.targets);
   orchestrator.followupPrompt = normalizeString(orchestratorSource.followupPrompt);
   orchestrator.resumePrompt = normalizeString(orchestratorSource.resumePrompt);
-  orchestrator.defaultPolicyGroup = normalizeString(orchestratorSource.defaultPolicyGroup, DEFAULT_ORCHESTRATOR.defaultPolicyGroup) || 'default';
+  const topLevelDefaultPolicyGroup = source.defaultPolicyGroup;
+  const topLevelProviderPolicyGroups = source.providerPolicyGroups;
+  orchestrator.defaultPolicyGroup = normalizeString(
+    Object.hasOwn(orchestratorSource, 'defaultPolicyGroup')
+      ? orchestratorSource.defaultPolicyGroup
+      : topLevelDefaultPolicyGroup,
+    DEFAULT_ORCHESTRATOR.defaultPolicyGroup,
+  ) || 'default';
   orchestrator.providerPolicyGroups = isPlainObject(orchestratorSource.providerPolicyGroups)
     ? cloneConfigValue(orchestratorSource.providerPolicyGroups)
-    : {};
+    : isPlainObject(topLevelProviderPolicyGroups)
+      ? cloneConfigValue(topLevelProviderPolicyGroups)
+      : {};
   orchestrator.rejectScopeConflicts = normalizeBoolean(orchestratorSource.rejectScopeConflicts, DEFAULT_ORCHESTRATOR.rejectScopeConflicts);
   config.orchestrator = orchestrator;
 
-  const policySource = isPlainObject(source.policyGroups) ? source.policyGroups : {};
+  const policySource = isPlainObject(source.policyGroups)
+    ? source.policyGroups
+    : isPlainObject(orchestratorSource.policyGroups)
+      ? orchestratorSource.policyGroups
+      : {};
   const policyGroups = { default: normalizePolicyGroup(policySource.default) };
   for (const [name, value] of Object.entries(policySource)) {
     if (name === 'default') continue;

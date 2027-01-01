@@ -58,9 +58,22 @@ function safeResolve(rootDir, relPath) {
   return { normalized, resolved };
 }
 
-function assertMetadataOutsideWorkspace(metadataFile, workspaceDir) {
-  if (isPathWithin(workspaceDir, metadataFile, true)) {
+function pathsOverlap(first, second) {
+  return isPathWithin(first, second, true) || isPathWithin(second, first, true);
+}
+
+function assertMetadataOutsideWorkspace(metadataFile, workspaceDir, baseDir) {
+  if (pathsOverlap(workspaceDir, metadataFile)) {
     throw new Error('metadataDir must be outside workspaceDir');
+  }
+  if (baseDir && pathsOverlap(baseDir, metadataFile)) {
+    throw new Error('metadataDir must be outside baseDir');
+  }
+}
+
+function assertSeparateDirectory(targetDir, baseDir, workspaceDir) {
+  if (pathsOverlap(targetDir, baseDir) || pathsOverlap(targetDir, workspaceDir)) {
+    throw new Error('targetDir must be separate from baseDir and workspaceDir');
   }
 }
 
@@ -377,7 +390,7 @@ export function createLayerWorkspace({ baseDir, workspaceDir, ownedPaths = [], m
   const metadataDefaults = defaultMetadataFile(absoluteWorkspaceDir);
   const absoluteMetadataDir = path.resolve(metadataDir ?? metadataDefaults.metadataDir);
   const metadataFile = path.join(absoluteMetadataDir, path.basename(metadataDir ? `${path.basename(absoluteWorkspaceDir)}-${createHash('sha256').update(`${absoluteBaseDir}\0${absoluteWorkspaceDir}`).digest('hex').slice(0, 16)}` : path.basename(metadataDefaults.metadataFile)) + (metadataDir ? '.json' : ''));
-  assertMetadataOutsideWorkspace(metadataFile, absoluteWorkspaceDir);
+  assertMetadataOutsideWorkspace(metadataFile, absoluteWorkspaceDir, absoluteBaseDir);
 
   const tree = walkFiles(absoluteBaseDir, { skipGit: true });
   ensureDirectories(absoluteWorkspaceDir, tree.directories);
@@ -574,6 +587,7 @@ export function diffWorkspace(workspaceOrMetaFile) {
 export function applyWorkspaceChanges(workspaceOrMetaFile, targetDir) {
   const { manifest } = loadManifest(workspaceOrMetaFile);
   const absoluteTargetDir = path.resolve(targetDir);
+  assertSeparateDirectory(absoluteTargetDir, manifest.baseDir, manifest.workspaceDir);
   mkdirSync(absoluteTargetDir, { recursive: true });
   const diff = diffWorkspace(workspaceOrMetaFile);
   for (const relativePath of [...diff.added, ...diff.modified]) {
@@ -601,7 +615,10 @@ export function disposeLayerWorkspace(workspaceOrMetaFile, { removeDir = true } 
   const { manifest, metadataFile } = loadManifest(workspaceOrMetaFile);
   const workspaceDir = path.resolve(manifest.workspaceDir);
   const baseDir = path.resolve(manifest.baseDir);
-  if (workspaceDir === baseDir || isPathWithin(workspaceDir, baseDir, true) || path.parse(workspaceDir).root === workspaceDir) {
+  if (pathsOverlap(workspaceDir, baseDir)
+    || pathsOverlap(workspaceDir, metadataFile)
+    || pathsOverlap(baseDir, metadataFile)
+    || path.parse(workspaceDir).root === workspaceDir) {
     throw new Error('refusing to dispose an unsafe workspace path');
   }
   if (removeDir) {

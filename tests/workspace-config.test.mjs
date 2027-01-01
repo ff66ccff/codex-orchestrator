@@ -15,6 +15,7 @@ import {
   saveConfig,
   updateConfig,
 } from '../src/config/workspace-config.mjs';
+import { resolvePolicyGroup } from '../src/policy/policy-groups.mjs';
 
 const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const temporaryRoots = [];
@@ -194,6 +195,20 @@ test('preserves custom policy groups and provider policy groups through normaliz
   assert.deepEqual(loaded.orchestrator.providerPolicyGroups, { 'provider/': 'strict' });
   assert.deepEqual(loaded.guards.customGuardValue, { enabled: true });
   assert.deepEqual(loaded.topLevelCustom, { keep: true });
+});
+
+test('supports top-level policy group aliases in the single workspace config', () => {
+  const workspaceRoot = makeWorkspace();
+  saveConfig({
+    defaultPolicyGroup: 'strict',
+    providerPolicyGroups: { 'provider/': 'strict' },
+    policyGroups: { strict: { limits: { maxCalls: 3 } } },
+  }, { workspaceRoot });
+  const loaded = loadConfig({ workspaceRoot });
+  assert.equal(loaded.orchestrator.defaultPolicyGroup, 'strict');
+  assert.deepEqual(loaded.orchestrator.providerPolicyGroups, { 'provider/': 'strict' });
+  assert.equal(loaded.policyGroups.strict.limits.maxCalls, 3);
+  assert.equal(resolvePolicyGroup('provider/model', loaded).name, 'strict');
 });
 
 test('returns an env fallback for malformed JSON and leaves the user file untouched', () => {

@@ -103,7 +103,13 @@ function writeConfigLocked(config, paths) {
     try { fs.unlinkSync(temporaryFile); } catch {}
   }
   const stat = fileStat(paths.configFile);
-  configCache.set(paths.configFile, { mtimeMs: stat?.mtimeMs ?? null, config: normalized, loadError: null });
+  configCache.set(paths.configFile, {
+    mtimeMs: stat?.mtimeMs ?? null,
+    ctimeMs: stat?.ctimeMs ?? null,
+    size: stat?.size ?? null,
+    config: normalized,
+    loadError: null,
+  });
   return normalized;
 }
 
@@ -207,17 +213,32 @@ export function loadConfig({ env = process.env, workspaceRoot, reload = false } 
   const stat = fileStat(paths.configFile);
   if (!stat) return buildConfigFromEnv(env);
   const cached = configCache.get(paths.configFile);
-  if (!reload && cached && cached.mtimeMs === stat.mtimeMs) {
+  if (!reload && cached
+    && cached.mtimeMs === stat.mtimeMs
+    && cached.ctimeMs === stat.ctimeMs
+    && cached.size === stat.size) {
     return cloneForReturn(cached.config, cached.loadError);
   }
   try {
     const config = readConfigFile(paths.configFile);
-    configCache.set(paths.configFile, { mtimeMs: stat.mtimeMs, config, loadError: null });
+    configCache.set(paths.configFile, {
+      mtimeMs: stat.mtimeMs,
+      ctimeMs: stat.ctimeMs,
+      size: stat.size,
+      config,
+      loadError: null,
+    });
     return cloneForReturn(config);
   } catch (error) {
     const loadError = error?.message || String(error);
     const fallback = buildConfigFromEnv(env);
-    configCache.set(paths.configFile, { mtimeMs: stat.mtimeMs, config: fallback, loadError });
+    configCache.set(paths.configFile, {
+      mtimeMs: stat.mtimeMs,
+      ctimeMs: stat.ctimeMs,
+      size: stat.size,
+      config: fallback,
+      loadError,
+    });
     return cloneForReturn(fallback, loadError);
   }
 }

@@ -195,6 +195,25 @@ describe('layer workspace', () => {
     assert.equal(execFileSync('git', ['-C', baseDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(), baseHead);
     assert.equal(readFileSync(path.join(baseDir, 'tracked.txt'), 'utf8'), 'initial\n');
   });
+
+  test('refuses applying changes into the base or disposing a workspace inside the base', () => {
+    const root = makeTempRoot();
+    const baseDir = makeBase(root);
+    const workspaceDir = path.join(root, 'workspace');
+    const workspace = createLayerWorkspace({ baseDir, workspaceDir, git: false });
+    writeFile(workspace, 'README.md', 'changed readme\n');
+
+    assert.throws(() => applyWorkspaceChanges(workspace, baseDir), /targetDir must be separate/);
+    assert.equal(readFileSync(path.join(baseDir, 'README.md'), 'utf8'), 'base readme\n');
+
+    const manifest = JSON.parse(readFileSync(workspace.metadataFile, 'utf8'));
+    manifest.workspaceDir = path.join(baseDir, 'nested');
+    mkdirSync(manifest.workspaceDir, { recursive: true });
+    writeFileSync(workspace.metadataFile, JSON.stringify(manifest));
+    assert.throws(() => disposeLayerWorkspace(workspace.metadataFile), /unsafe workspace path/);
+    assert.equal(existsSync(baseDir), true);
+    assert.equal(existsSync(path.join(baseDir, 'README.md')), true);
+  });
 });
 
 describe('owned path scope', () => {

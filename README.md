@@ -67,6 +67,8 @@
 
 `providerPolicyGroups` 支持 provider 前缀和 `*` 通配符，最长匹配优先。没有匹配时使用 `defaultPolicyGroup`。每个策略组可定义三个会话指标上限、告警比例、是否自动交接、交接提示、successor 提示以及 `errorPolicy`。
 
+为兼容早期单文件配置，`providerPolicyGroups`、`defaultPolicyGroup` 和 `policyGroups` 也可以放在配置文件顶层。规范化后它们会使用同一份策略配置，嵌套的 `orchestrator` 字段优先。
+
 省略 `errorPolicy` 时使用内置错误规则。显式设置为空数组会关闭该策略组的错误规则。
 
 内置错误分类包含以下行为。

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { evaluateModelPolicy } from '../guards.mjs';
 import { ensureConfig, loadConfig, resolvePaths, updateConfig } from '../config/workspace-config.mjs';
 import { evaluateUsage, formatHandoffPrompt, formatSuccessorPrompt, resolvePolicyGroup } from '../policy/policy-groups.mjs';
@@ -71,6 +72,7 @@ function configSettings(config) {
 
 export class Orchestrator {
   constructor({ client, callTool, stateFile, countRounds } = {}) {
+    this._lockToken = randomUUID();
     this.client = client;
     this.callTool = callTool;
     this.workspaceRoot = resolvePaths().workspaceRoot;
@@ -248,6 +250,9 @@ export class Orchestrator {
     }
     const lockFile = `${this.stateFile}.flock`;
     const fd = this._acquireFileLock(lockFile);
+    if (fd === null) {
+      throw new Error(`Timed out acquiring state lock: ${lockFile}`);
+    }
     this._inExternalMutate = true;
     try {
       const disk = this._readDiskState();
@@ -532,32 +537,50 @@ export class Orchestrator {
   _acquireLock() {
     const lockFile = `${this.stateFile}.lock`;
     this._lockChecked = true;
-    try {
-      if (fs.existsSync(lockFile)) {
-        let info = null;
-        try { info = JSON.parse(fs.readFileSync(lockFile, 'utf8')); } catch {}
-        if (info && info.pid && info.pid !== process.pid) {
-          let alive = false;
-          try { process.kill(info.pid, 0); alive = true; } catch {}
-          if (alive) {
-            this._lockHeldBy = info.pid;
-            return false;
-          }
-        }
-      }
-      fs.mkdirSync(path.dirname(lockFile), { recursive: true });
-      fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, startedAt: nowIso() }));
-      this._lockFile = lockFile;
-      this._lockHeldBy = null;
-      return true;
-    } catch {
+    try { fs.mkdirSync(path.dirname(lockFile), { recursive: true }); } catch {
       // If locking fails for filesystem reasons, run without a lock rather than not at all.
       return true;
+    }
+    for (;;) {
+      try {
+        const fd = fs.openSync(lockFile, 'wx');
+        try {
+          fs.writeSync(fd, JSON.stringify({ pid: process.pid, token: this._lockToken, startedAt: nowIso() }));
+        }
+        finally { fs.closeSync(fd); }
+        this._lockFile = lockFile;
+        this._lockHeldBy = null;
+        return true;
+      } catch (error) {
+        if (error?.code !== 'EEXIST') {
+          // If locking fails for another filesystem reason, run without a lock rather than not at all.
+          return true;
+        }
+        let info = null;
+        try { info = JSON.parse(fs.readFileSync(lockFile, 'utf8')); } catch {}
+        const ownedByThisInstance = info?.pid === process.pid && info?.token === this._lockToken;
+        if (info?.pid && !ownedByThisInstance) {
+          try {
+            process.kill(info.pid, 0);
+            this._lockHeldBy = info.pid;
+            return false;
+          } catch {
+            // The recorded owner is gone. Remove the stale lock and retry the exclusive create.
+          }
+        }
+        try { fs.unlinkSync(lockFile); } catch (unlinkError) {
+          if (unlinkError?.code !== 'ENOENT') return false;
+        }
+      }
     }
   }
 
   _releaseLock() {
     if (!this._lockFile) return;
+    try {
+      const info = JSON.parse(fs.readFileSync(this._lockFile, 'utf8'));
+      if (info?.token && info.token !== this._lockToken) return;
+    } catch {}
     try { fs.unlinkSync(this._lockFile); } catch {}
     this._lockFile = null;
   }
