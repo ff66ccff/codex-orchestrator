@@ -1192,6 +1192,17 @@ export class Orchestrator {
     };
     this._log(`${phase} error ${task.id} category=${decision.category} action=${decision.action}: ${message.slice(0, 220)}`);
 
+    // An ignored turn error is treated as a completed turn by the normal
+    // qualification/follow-up path. Spawn and resume errors still need the
+    // existing scheduler state so the next tick can make progress.
+    if (decision.action === 'ignore' && phase === 'turn') {
+      task.turnActive = false;
+      task.status = 'active';
+      task.needsResume = false;
+      task.note = `${decision.category}: ignored`;
+      return decision;
+    }
+
     if (decision.action === 'fail') {
       this._finishAsFailed(task, message, decision.category);
       return decision;
@@ -1436,9 +1447,9 @@ export class Orchestrator {
       return;
     }
 
-    if (handoffHeader === 'rotate_required' || usageDecision.status === 'rotate_required') {
+    if (usageDecision.status === 'rotate_required') {
       if (this._policyFor(task).group.autoHandoff) {
-        this._handoffTask(task, handoffHeader === 'rotate_required' ? 'provider_rotate_required' : 'policy_limit_reached', {
+        this._handoffTask(task, 'policy_limit_reached', {
           usage: task.usage, policyStatus: usageDecision.status,
         });
       } else {
@@ -1455,11 +1466,30 @@ export class Orchestrator {
       return;
     }
     task.zeroRoundRetries = rounds.total > 0 ? task.zeroRoundRetries : (task.zeroRoundRetries || 0) + 1;
-    this._applyErrorDecision(task, {
+    const decision = this._applyErrorDecision(task, {
       message: err || status,
+      code: ev?.data?.error?.code,
       headers: ev?.data?.headers || ev?.data?.error?.headers,
       status: ev?.data?.statusCode || ev?.data?.error?.status,
+      retryAfter: ev?.data?.retryAfter ?? ev?.data?.error?.retryAfter,
     }, 'turn', rounds);
+    if (decision.action === 'ignore') {
+      task.lastError = null;
+      if (rounds.total >= settings.minRounds) {
+        this._qualify(task, rounds, 'completed_ignored_error');
+        return;
+      }
+      if (task.followups < settings.maxFollowups) {
+        task.followups += 1;
+        task.needsResume = true;
+        task.note = `ignored error after ${rounds.total} rounds (<${settings.minRounds}); follow-up #${task.followups} queued`;
+        this._save();
+        return;
+      }
+      this._finishAsFailed(task, `did not reach ${settings.minRounds} rounds after ${settings.maxFollowups} follow-ups (rounds=${rounds.total})`, 'failed_short');
+      this._save();
+      return;
+    }
     if (task.status === 'pending' && rounds.total === 0 && task.zeroRoundRetries >= settings.maxZeroRoundRetries) {
       task.status = 'skipped';
       task.finishedAt = nowIso();

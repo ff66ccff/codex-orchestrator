@@ -48,6 +48,12 @@ test('default rules classify real messages in priority order', () => {
   }
 });
 
+test('explicit safety blocked codes fail without relying on a retryable 403', () => {
+  const result = classifyError({ status: 403, code: 'safety_blocked' });
+  assert.equal(result.category, 'safety_blocked');
+  assert.equal(result.action, 'fail');
+});
+
 test('only relevant header values participate in matching', () => {
   for (const headers of [
     { 'X-Pirten-Handoff-Status': 'rotate_required' },

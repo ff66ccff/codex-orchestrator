@@ -222,6 +222,70 @@ test('safety cooldown pauses the provider and 429 uses backoff', async () => {
   }
 });
 
+test('custom ignore completes the turn path without an automatic retry', async () => {
+  const h = makeHarness({
+    configure: (config) => {
+      config.policyGroups.default.errorPolicy = [{ match: 'ignored transport error', action: 'ignore' }];
+    },
+  });
+  try {
+    const [added] = h.orchestrator.addTasks([{ title: 'ignore', prompt: 'work', model: 'provider/model', cwd: h.root }]);
+    await h.orchestrator.tick();
+    await h.orchestrator.onTurnCompleted({
+      threadId: 'thread-1',
+      data: { status: 'failed', error: { message: 'ignored transport error' } },
+    });
+    const task = h.orchestrator.state.tasks.find((item) => item.id === added.id);
+    assert.equal(task.status, 'qualified');
+    assert.equal(task.lastErrorInfo.action, 'ignore');
+    const sendsBefore = h.calls.filter((call) => call.name === 'codex_send_turn').length;
+    await h.orchestrator.tick();
+    assert.equal(h.calls.filter((call) => call.name === 'codex_send_turn').length, sendsBefore);
+  } finally {
+    cleanup(h);
+  }
+});
+
+test('turn-completed error policy receives structured Retry-After', async () => {
+  const h = makeHarness({ rounds: { total: 0, assistant: 0, calls: 0 } });
+  try {
+    const [added] = h.orchestrator.addTasks([{ title: 'retry-after', prompt: 'work', model: 'provider/model', cwd: h.root }]);
+    await h.orchestrator.tick();
+    await h.orchestrator.onTurnCompleted({
+      threadId: 'thread-1',
+      data: { status: 'failed', error: { message: '429 Too Many Requests', retryAfter: 7 } },
+    });
+    const task = h.orchestrator.state.tasks.find((item) => item.id === added.id);
+    assert.equal(task.status, 'pending');
+    assert.ok(h.orchestrator._cooldown[task.provider] >= Date.now() + 6_000);
+    assert.ok(h.orchestrator._cooldown[task.provider] < Date.now() + 12_000);
+  } finally {
+    cleanup(h);
+  }
+});
+
+test('custom error policy can override rotate_required on a failed turn', async () => {
+  const h = makeHarness({
+    configure: (config) => {
+      config.policyGroups.default.errorPolicy = [{ match: 'rotate_required', action: 'fail' }];
+    },
+  });
+  try {
+    const [added] = h.orchestrator.addTasks([{ title: 'custom rotate', prompt: 'work', model: 'provider/model', cwd: h.root }]);
+    await h.orchestrator.tick();
+    await h.orchestrator.onTurnCompleted({
+      threadId: 'thread-1',
+      data: { status: 'failed', headers: { 'X-Pirten-Handoff-Status': 'rotate_required' }, error: { message: 'provider stopped' } },
+    });
+    const task = h.orchestrator.state.tasks.find((item) => item.id === added.id);
+    assert.equal(task.status, 'failed');
+    assert.equal(task.lastErrorInfo.action, 'fail');
+    assert.equal(h.orchestrator.state.tasks.filter((item) => item.parentTaskId === added.id).length, 0);
+  } finally {
+    cleanup(h);
+  }
+});
+
 test('normal short completion still queues the minRounds follow-up in the same thread', async () => {
   const h = makeHarness({ rounds: { total: 1, assistant: 1, calls: 0 } });
   try {

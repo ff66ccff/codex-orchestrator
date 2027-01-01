@@ -7,7 +7,7 @@ export const VALID_ACTIONS = Object.freeze([
 export const DEFAULT_ERROR_POLICY = Object.freeze([
   {
     category: 'safety_blocked', action: 'fail',
-    match: '该会话已被安全策略屏蔽|session (?:has been )?blocked by (?:the )?safety policy',
+    match: 'safety[_ -]?blocked|该会话已被安全策略屏蔽|session (?:has been )?blocked by (?:the )?safety policy',
   },
   {
     category: 'safety_cooldown', action: 'pause_provider',
