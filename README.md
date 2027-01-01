@@ -14,6 +14,14 @@
 2. 将 `mcp_config.example.json` 复制为 `mcp_config.json`。
 3. 修改 `args` 中的 `server.mjs` 路径，并按需设置 `CODEX_MCP_WORKSPACE_ROOT` 及下列环境变量。
 
+## 项目结构
+
+- `src/` 保存现代化实现。`src/server.mjs` 是 MCP stdio 服务主体，基础模块位于 `src/`，编排器位于 `src/orchestrator/`。
+- `server.mjs` 保持原有入口路径并转入 `src/server.mjs`。
+- `lib/` 保留兼容 shim，旧的 `lib/*.mjs` 导入会 re-export 到 `src/` 实现。
+- `src/config/`、`src/policy/` 和 `src/workspace/` 为后续模块预留目录。
+- 运行完整测试使用 `npm test`，也可以直接运行 `node --test tests/*.test.mjs`。
+
 ## 环境变量配置
 
 ### 路径与运行时
