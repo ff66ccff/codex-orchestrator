@@ -8,7 +8,6 @@
       "env": {
         "CODEX_MCP_WORKSPACE_ROOT": "",
         "CODEX_MCP_CONFIG": "",
-        "CODEX_MCP_ORCH_STATE": "",
         "CODEX_MCP_ORCH_AUTOSTART": "0"
       }
     }
