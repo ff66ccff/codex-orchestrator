@@ -45,6 +45,7 @@ export const DEFAULT_ORCHESTRATOR = Object.freeze({
   resumePrompt: '',
   defaultPolicyGroup: 'default',
   providerPolicyGroups: {},
+  rejectScopeConflicts: false,
 });
 
 export const DEFAULT_POLICY_GROUP = Object.freeze({
@@ -54,7 +55,8 @@ export const DEFAULT_POLICY_GROUP = Object.freeze({
   autoHandoff: true,
   handoffPrompt: '',
   successorPrompt: '',
-  errorPolicy: [],
+  // Undefined means use the built-in error policy. An explicit [] disables rules.
+  errorPolicy: undefined,
 });
 
 /** Return true for JSON object values, excluding arrays and null. */
@@ -238,6 +240,7 @@ export function normalizeConfig(input = {}) {
   orchestrator.providerPolicyGroups = isPlainObject(orchestratorSource.providerPolicyGroups)
     ? cloneConfigValue(orchestratorSource.providerPolicyGroups)
     : {};
+  orchestrator.rejectScopeConflicts = normalizeBoolean(orchestratorSource.rejectScopeConflicts, DEFAULT_ORCHESTRATOR.rejectScopeConflicts);
   config.orchestrator = orchestrator;
 
   const policySource = isPlainObject(source.policyGroups) ? source.policyGroups : {};

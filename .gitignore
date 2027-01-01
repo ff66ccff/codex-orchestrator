@@ -10,3 +10,4 @@ mcp_config.json
 .DS_Store
 Thumbs.db
 node_modules/
+.codex-orchestrator/

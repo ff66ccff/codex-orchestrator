@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { countExternalActiveByPrefixes, getThreadSnapshotFromDb } from './state-reader.mjs';
+import { loadConfig, resolvePaths } from './config/workspace-config.mjs';
 
 const VALID_SANDBOXES = ['read-only', 'workspace-write', 'danger-full-access'];
 const VALID_APPROVAL_POLICIES = ['never', 'on-request', 'untrusted'];
@@ -130,47 +131,11 @@ function matchesPattern(value, pattern) {
 }
 
 export function getGuardConfig() {
-  const defaultSandboxRaw = (process.env.CODEX_MCP_DEFAULT_SANDBOX || 'danger-full-access').trim();
-  const defaultSandbox = VALID_SANDBOXES.includes(defaultSandboxRaw) ? defaultSandboxRaw : 'danger-full-access';
-
-  const defaultApprovalRaw = (process.env.CODEX_MCP_DEFAULT_APPROVAL_POLICY || 'never').trim();
-  const defaultApprovalPolicy = VALID_APPROVAL_POLICIES.includes(defaultApprovalRaw)
-    ? defaultApprovalRaw
-    : 'never';
-
+  const paths = resolvePaths();
+  const config = loadConfig({ workspaceRoot: paths.workspaceRoot, reload: true });
   return {
-    workspaceRoot: path.resolve((process.env.CODEX_MCP_WORKSPACE_ROOT || '').trim() || process.cwd()),
-    defaultModel: (process.env.CODEX_MCP_DEFAULT_MODEL || '').trim(),
-    defaultSandbox,
-    defaultApprovalPolicy,
-    allowProviderModelFallback: parseBoolEnv('CODEX_MCP_ALLOW_PROVIDER_MODEL_FALLBACK', false),
-    experimentalApi: parseBoolEnv('CODEX_MCP_EXPERIMENTAL_API', true),
-    maxConcurrency: parseIntEnv('CODEX_MCP_MAX_CONCURRENCY', 16, { min: 1 }),
-    modelConcurrencyLimits: parseKeyValueMapEnv('CODEX_MCP_MODEL_CONCURRENCY_LIMITS', {
-      numeric: true,
-      stripTrailingWildcard: true,
-    }),
-    blockedModelPatterns: parseListEnv('CODEX_MCP_BLOCKED_MODEL_PATTERNS'),
-    modelPools: parseModelPoolsEnv('CODEX_MCP_MODEL_POOLS'),
-    providerNotes: (process.env.CODEX_MCP_PROVIDER_NOTES || '').trim(),
-    protectedPaths: parseListEnv('CODEX_MCP_PROTECTED_PATHS'),
-    warnWorkspaceRootWrite: parseBoolEnv('CODEX_MCP_WARN_WORKSPACE_ROOT_WRITE', true),
-    allowDangerousSandbox: parseBoolEnv('CODEX_MCP_ALLOW_DANGEROUS_SANDBOX', true),
-    externalActiveWindowMinutes: parseIntEnv('CODEX_MCP_EXTERNAL_ACTIVE_MINUTES', 10, { min: 1 }),
-    defaultWindowMinutes: parseIntEnv('CODEX_MCP_DEFAULT_WINDOW_MINUTES', 15, { min: 1 }),
-    modelCatalogPath: (process.env.CODEX_MCP_MODEL_CATALOG_PATH || '').trim(),
-    cwdBuckets: parseKeyValueMapEnv('CODEX_MCP_CWD_BUCKETS'),
-    initTimeoutMs: parseIntEnv('CODEX_MCP_INIT_TIMEOUT_MS', 20000, { min: 1000 }),
-    rpcTimeoutMs: parseIntEnv('CODEX_MCP_RPC_TIMEOUT_MS', 60000, { min: 1000 }),
-    defaultTurnWaitMs: parseIntEnv('CODEX_MCP_DEFAULT_WAIT_MS', 90000, { min: 1000 }),
-    maxTurnWaitMs: parseIntEnv('CODEX_MCP_MAX_WAIT_MS', 300000, { min: 1000 }),
-    defaultEventWaitMs: parseIntEnv('CODEX_MCP_DEFAULT_EVENT_WAIT_MS', 30000, { min: 500 }),
-    maxEventWaitMs: parseIntEnv('CODEX_MCP_MAX_EVENT_WAIT_MS', 120000, { min: 500 }),
-    defaultExecTimeoutMs: parseIntEnv('CODEX_MCP_DEFAULT_EXEC_TIMEOUT_MS', 30000, { min: 1000 }),
-    maxEvents: parseIntEnv('CODEX_MCP_MAX_EVENTS', 500, { min: 10 }),
-    maxStderrLines: parseIntEnv('CODEX_MCP_MAX_STDERR_LINES', 80, { min: 10 }),
-    maxTextStore: parseIntEnv('CODEX_MCP_MAX_TEXT_STORE', 32768, { min: 256 }),
-    maxTextEvent: parseIntEnv('CODEX_MCP_MAX_TEXT_EVENT', 4000, { min: 200 }),
+    ...config.guards,
+    workspaceRoot: paths.workspaceRoot,
   };
 }
 

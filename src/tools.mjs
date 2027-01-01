@@ -19,6 +19,16 @@ import {
   listThreadsFromDb,
   readModelCatalog,
 } from './state-reader.mjs';
+import {
+  applyWorkspaceChanges,
+  createLayerWorkspace,
+  diffWorkspace,
+  disposeLayerWorkspace,
+  materializePath,
+  verifyLayerWorkspace,
+  writeFile as writeLayerFile,
+} from './workspace/layer-workspace.mjs';
+import { assertPathsWithinScope, findOwnedPathConflicts, normalizeOwnedPaths } from './workspace/scope.mjs';
 
 function compactThread(t) {
   if (!t) return null;
@@ -56,6 +66,81 @@ function makeTool(name, description, properties = {}, required = [], handler) {
 
 export function buildTools(client, orchestrator = null) {
   const tools = [
+    makeTool(
+      'codex_workspace_create',
+      'Create a no-worktree copy-on-write layered workspace. Owned paths are copied for safe writes. Other files use hardlink/reflink references where available, so materialize a referenced file before writing it. This is scope-safe and has no FUSE dependency on Windows.',
+      {
+        baseDir: { type: 'string' },
+        workspaceDir: { type: 'string' },
+        ownedPaths: { type: 'array', items: { type: 'string' } },
+        metadataDir: { type: 'string' },
+        git: { type: 'boolean' },
+      },
+      ['baseDir', 'workspaceDir'],
+      async (args) => createLayerWorkspace({
+        baseDir: path.resolve(args.baseDir),
+        workspaceDir: path.resolve(args.workspaceDir),
+        ownedPaths: args.ownedPaths || [],
+        ...(args.metadataDir ? { metadataDir: path.resolve(args.metadataDir) } : {}),
+        git: args.git !== false,
+      }),
+    ),
+    makeTool(
+      'codex_workspace_materialize',
+      'Materialize one referenced file in a no-worktree COW layer before editing it. Paths are validated relative to the layered workspace.',
+      { workspace: { type: 'string' }, path: { type: 'string' } },
+      ['workspace', 'path'],
+      async (args) => materializePath(args.workspace, args.path),
+    ),
+    makeTool(
+      'codex_workspace_write',
+      'Write a file inside a no-worktree COW layer. Referenced files are materialized automatically, with path traversal and .git writes rejected.',
+      { workspace: { type: 'string' }, path: { type: 'string' }, data: { type: 'string' }, encoding: { type: 'string' } },
+      ['workspace', 'path', 'data'],
+      async (args) => ({ path: writeLayerFile(args.workspace, args.path, args.data, args.encoding || 'utf8') }),
+    ),
+    makeTool(
+      'codex_workspace_diff',
+      'Return additions, modifications, deletions, unchanged count, and scope/reference warnings for a no-worktree COW layer.',
+      { workspace: { type: 'string' } },
+      ['workspace'],
+      async (args) => diffWorkspace(args.workspace),
+    ),
+    makeTool(
+      'codex_workspace_apply',
+      'Apply a layered workspace diff to a target directory with validated relative paths. This copies changes and does not create a worktree.',
+      { workspace: { type: 'string' }, targetDir: { type: 'string' } },
+      ['workspace', 'targetDir'],
+      async (args) => applyWorkspaceChanges(args.workspace, path.resolve(args.targetDir)),
+    ),
+    makeTool(
+      'codex_workspace_dispose',
+      'Dispose a no-worktree COW layer and its manifest. The base directory is protected from disposal.',
+      { workspace: { type: 'string' }, removeDir: { type: 'boolean' } },
+      ['workspace'],
+      async (args) => { disposeLayerWorkspace(args.workspace, { removeDir: args.removeDir !== false }); return { ok: true }; },
+    ),
+    makeTool(
+      'codex_workspace_verify',
+      'Verify a no-worktree COW layer for missing files, base corruption risk, and owned-scope violations. Windows uses ordinary files and links because FUSE is unavailable.',
+      { workspace: { type: 'string' } },
+      ['workspace'],
+      async (args) => verifyLayerWorkspace(args.workspace),
+    ),
+    makeTool(
+      'codex_workspace_scope_check',
+      'Check owned-path overlap between tasks or return paths outside an owned scope before applying changes.',
+      {
+        tasks: { type: 'array', items: { type: 'object' } },
+        paths: { type: 'array', items: { type: 'string' } },
+        ownedPaths: { type: 'array', items: { type: 'string' } },
+      },
+      [],
+      async (args) => ({
+        conflicts: args.tasks ? findOwnedPathConflicts(args.tasks) : [],
+        outsideScope: args.paths ? assertPathsWithinScope(args.paths, normalizeOwnedPaths(args.ownedPaths || [])) : [],
+      }),
+    ),
     makeTool(
       'codex_server_status',
       'Return managed codex app-server status (running, PID, active turns, latestSeq, stderr tail) plus active guardrails and configuration.',

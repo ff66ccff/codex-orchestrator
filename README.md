@@ -1,113 +1,130 @@
 # codex-orchestrator MCP 插件
 
-[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
-
-零依赖的 MCP 服务器，通过 stdio 暴露 **Route A** `codex app-server --listen stdio://` 的 JSON-RPC 编排接口，并结合只读 SQLite 提供统一的 Codex 线程/任务状态观测能力。
-
-- **零外部依赖**：纯 Node.js 实现（推荐 v24+，使用内置 `node:sqlite`）。
-- **Windows 友好默认**：默认 `danger-full-access`，未显式关闭时允许 `danger-full-access`（避免 Codex 在 Windows 下对 `workspace-write`/`read-only` 调用受限令牌沙箱导致串行卡顿）；同时保留可选的受保护路径校验、模型禁用规则和只读 SQLite 外部活跃检测。
-- **完全参数化**：不硬编码工作区路径、私有模型名、供应商限流或项目专属路径规则，所有策略与超时均可通过环境变量配置。
+这是一个面向 Codex app-server 的 MCP 编排器。它提供线程管理、模型和安全护栏、持久任务队列、策略组预算、自动交接、结果和 PR 追踪，以及 Windows 可用的轻量工作区层。
 
 ## 快速开始
 
-1. 克隆本仓库或解压 Release 中的 `codex-orchestrator.zip`，将目录放到 MCP 客户端的插件目录中（例如 `<workspace>/.agents/plugins/codex-orchestrator/`）。
-2. 将 `mcp_config.example.json` 复制为 `mcp_config.json`。
-3. 修改 `args` 中的 `server.mjs` 路径，并按需设置 `CODEX_MCP_WORKSPACE_ROOT` 及下列环境变量。
+1. 复制 `mcp_config.example.json` 为 MCP 客户端使用的配置。
+2. 把 `args` 中的 `server.mjs` 改成仓库的绝对路径。
+3. 设置 `CODEX_MCP_WORKSPACE_ROOT`。每个工作区第一次启动时会创建 `<workspaceRoot>/.codex-orchestrator/config.json`。
+4. 把模型、并发、护栏和编排参数写入这个 `config.json`。环境变量只用于首次引导和兼容路径覆盖，之后配置文件是唯一来源。
 
-## 项目结构
+## 架构
 
-- `src/` 保存现代化实现。`src/server.mjs` 是 MCP stdio 服务主体，基础模块位于 `src/`，编排器位于 `src/orchestrator/`。
-- `server.mjs` 保持原有入口路径并转入 `src/server.mjs`。
-- `lib/` 保留兼容 shim，旧的 `lib/*.mjs` 导入会 re-export 到 `src/` 实现。
-- `src/config/`、`src/policy/` 和 `src/workspace/` 为后续模块预留目录。
-- 运行完整测试使用 `npm test`，也可以直接运行 `node --test tests/*.test.mjs`。
+- `server.mjs` 是保持兼容的 stdio MCP 入口。
+- `src/app-server-client.mjs` 管理 app-server JSON-RPC、事件和线程快照。
+- `src/guards.mjs` 从工作区配置读取模型、安全、并发和路径护栏。
+- `src/orchestrator/orchestrator.mjs` 负责任务状态、调度、续跑、错误动作和 successor 任务。
+- `src/config/` 提供配置 schema、原子写入和旧状态迁移。
+- `src/policy/` 提供 provider 到策略组映射、预算评估和可配置错误规则。
+- `src/workspace/` 提供 LayerFS-inspired 的 no-worktree COW 工作区和 owned-path 检查。
+- `lib/*` 继续作为旧导入路径 shim，保留现有集成方式。
 
-## 环境变量配置
+## 单一配置文件和工作区隔离
 
-### 路径与运行时
+默认路径如下。
 
-| 环境变量 | 默认值 | 说明 |
-|---|---|---|
-| `CODEX_BIN` | 自动探测 | 显式指定 `codex` / `codex.exe` 可执行文件路径 |
-| `CODEX_HOME` | `~/.codex` | Codex 数据目录（包含 SQLite 状态数据库） |
-| `CODEX_MCP_WORKSPACE_ROOT` | `process.cwd()`（留空自动同步 harness 工作区） | 新建线程/执行命令的默认 `cwd`，以及 `workspace` 分桶基准路径；同时作为 `codex app-server` 子进程的默认 `cwd` 保持与 harness 工作区同步 |
-| `CODEX_MCP_MODEL_CATALOG_PATH` | `""`（禁用） | 可选的 JSON 模型目录文件路径（绝对路径或相对 `CODEX_HOME`），用于 `preferCache=true` 或 `model/list` 失败时的回退 |
-| `CODEX_MCP_CWD_BUCKETS` | `""` | 可选的 `cwd` 分桶规则，支持 `label=substring,label2=substring2` 或 JSON 对象，供 `codex_fleet_status` 使用 |
+```text
+<workspaceRoot>/.codex-orchestrator/config.json
+<workspaceRoot>/.codex-orchestrator/state.json
+```
 
-### 线程与回合默认值
+`CODEX_MCP_CONFIG` 可以覆盖配置文件路径。`CODEX_MCP_ORCH_STATE` 只保留为状态文件兼容覆盖。不同 `workspaceRoot` 的配置、任务和状态互不共享。`updateConfig` 使用锁文件、临时文件和原子替换，guards 与 orchestrator 在下一次读取时都会看到同一份配置。
 
-| 环境变量 | 默认值 | 说明 |
-|---|---|---|
-| `CODEX_MCP_DEFAULT_MODEL` | `""`（沿用 Codex 默认） | 新建线程的默认模型 ID；留空时不传 `model` 字段，交由 Codex 自行选择默认模型 |
-| `CODEX_MCP_DEFAULT_SANDBOX` | `danger-full-access` | 默认沙箱模式（`read-only`、`workspace-write`、`danger-full-access`；Windows 下避免受限令牌沙箱串行） |
-| `CODEX_MCP_DEFAULT_APPROVAL_POLICY` | `never` | 默认审批策略（`never`、`on-request`、`untrusted`） |
-| `CODEX_MCP_ALLOW_PROVIDER_MODEL_FALLBACK` | `0` | 是否允许供应商模型回退（设为 `1` 开启） |
-| `CODEX_MCP_EXPERIMENTAL_API` | `1` | 初始化时是否请求 `capabilities.experimentalApi`（设为 `0` 关闭） |
+配置文件的主要结构如下。未知字段会保留，便于逐步扩展。
 
-### 并发控制、策略与安全护栏
+```json
+{
+  "version": 2,
+  "guards": {
+    "defaultModel": "provider/model",
+    "maxConcurrency": 16,
+    "modelConcurrencyLimits": { "provider/": 1 },
+    "modelPools": { "astra": ["provider/model"] },
+    "blockedModelPatterns": [],
+    "allowDangerousSandbox": true
+  },
+  "orchestrator": {
+    "minRounds": 15,
+    "maxFollowups": 12,
+    "providerPolicyGroups": { "provider/": "default" },
+    "defaultPolicyGroup": "default",
+    "rejectScopeConflicts": false
+  },
+  "policyGroups": {
+    "default": {
+      "limits": { "maxCalls": 100, "maxAssistantRounds": 100, "maxInputTokens": 250000 },
+      "warnRatio": 0.85,
+      "autoHandoff": true
+    }
+  }
+}
+```
 
-| 环境变量 | 默认值 | 说明 |
-|---|---|---|
-| `CODEX_MCP_MAX_CONCURRENCY` | `16` | 本 MCP 进程托管的最大并发活跃回合数 |
-| `CODEX_MCP_MODEL_CONCURRENCY_LIMITS` | `""` | 可选的按模型前缀并发上限，如 `provider-a/=2,provider-b/=4` 或 JSON `{"provider-a/":2}`（前缀大小写不敏感；设为 `0` 可禁用该前缀） |
-| `CODEX_MCP_BLOCKED_MODEL_PATTERNS` | `""` | 可选的逗号分隔禁用模型规则，支持子串匹配或正则（`/pattern/i`） |
-| `CODEX_MCP_MODEL_POOLS` | `""` | 可选的自动路由模型池，如 `astra=provider-a/model-1\|provider-a/model-2\|provider-b/model-3;small=...` 或 JSON `{"astra":["...","..."]}`（不同模型共享同一池，见下文“自动路由”） |
-| `CODEX_MCP_PROTECTED_PATHS` | `""` | 可选的逗号分隔受保护路径规则（子串或 `/pattern/i`），在写沙箱下拒绝写入 |
-| `CODEX_MCP_WARN_WORKSPACE_ROOT_WRITE` | `1` | 写模式下若 `cwd` 等于 `CODEX_MCP_WORKSPACE_ROOT` 是否输出警告（设为 `0` 关闭） |
-| `CODEX_MCP_ALLOW_DANGEROUS_SANDBOX` | `1` | 是否允许 `danger-full-access` 沙箱（默认允许；设为 `0` 禁用） |
-| `CODEX_MCP_EXTERNAL_ACTIVE_MINUTES` | `10` | 将 SQLite 中未完成回合判定为“外部活跃”的时间窗口（分钟） |
-| `CODEX_MCP_DEFAULT_WINDOW_MINUTES` | `15` | `codex_fleet_status` 默认统计回溯窗口（分钟） |
+旧版状态文件中的 `settings` 会在首次使用时迁移到配置文件。规范化后的状态文件不再保存 `settings`，但 `codex_orch_status` 继续提供兼容的 `settings.limits` 和 `settings.pools` 派生字段。
 
-### 超时与缓冲区限制
+## 策略组和错误动作
 
-| 环境变量 | 默认值 | 说明 |
-|---|---|---|
-| `CODEX_MCP_INIT_TIMEOUT_MS` | `20000` | `initialize` 握手超时时间（毫秒） |
-| `CODEX_MCP_RPC_TIMEOUT_MS` | `60000` | 默认 JSON-RPC 请求超时时间（毫秒） |
-| `CODEX_MCP_DEFAULT_WAIT_MS` | `90000` | 回合 `wait=true` 默认等待超时（毫秒） |
-| `CODEX_MCP_MAX_WAIT_MS` | `300000` | 回合 `wait=true` 最大等待超时（毫秒） |
-| `CODEX_MCP_DEFAULT_EVENT_WAIT_MS` | `30000` | `codex_wait_events` 默认超时（毫秒） |
-| `CODEX_MCP_MAX_EVENT_WAIT_MS` | `120000` | `codex_wait_events` 最大超时（毫秒） |
-| `CODEX_MCP_DEFAULT_EXEC_TIMEOUT_MS` | `30000` | `codex_command_exec` 默认超时（毫秒） |
-| `CODEX_MCP_MAX_EVENTS` | `500` | 内存事件环形缓冲区大小 |
-| `CODEX_MCP_MAX_STDERR_LINES` | `80` | 保留的 stderr 日志最大行数 |
-| `CODEX_MCP_MAX_TEXT_STORE` | `32768` | 存储的 Agent 消息与命令输出最大字符数 |
-| `CODEX_MCP_MAX_TEXT_EVENT` | `4000` | 事件摘要中包含的最大字符数 |
+`providerPolicyGroups` 支持 provider 前缀和 `*` 通配符，最长匹配优先。没有匹配时使用 `defaultPolicyGroup`。每个策略组可定义三个会话指标上限、告警比例、是否自动交接、交接提示、successor 提示以及 `errorPolicy`。
 
-## 异步任务编排（内置 Orchestrator）
+省略 `errorPolicy` 时使用内置错误规则。显式设置为空数组会关闭该策略组的错误规则。
 
-MCP 服务器进程内自带一个持久化任务队列引擎（`lib/orchestrator.mjs`），开启后**自动补发 provider 槽位**，无需外部驱动脚本：
+内置错误分类包含以下行为。
 
-- `codex_orch_add_tasks` 入队任务（`title` / `prompt` / `model` / `effort` / `cwd` / `name`），`codex_orch_start` 启动、`codex_orch_pause` 暂停。
-- 每轮调度（默认事件等待 15s 超时后触发）按队列顺序从 `pending` 取任务，在 `CODEX_MCP_MODEL_CONCURRENCY_LIMITS`（或 `settings.limits` 覆盖）允许的并发内调用 `codex_spawn_thread`；`settings.targets[provider]` 达到后不再为该 provider 拉新任务。
-- **自动路由（`CODEX_MCP_MODEL_POOLS`）**：把等价模型配成一个池（如 `astra=ccs-ziro/gpt-6-astra|ccs-ziro/gpt-6.3-astra|ccs-key-ruo/gpt-6.3-astra|ccs-api/gpt-6.3-astra`）。入队时 `model` 可写 `pool:astra`（或 `auto` / 留空）——调度器每次派发时实时读取各 provider 的空闲并发（`cap - active`，同时避开冷却中/cap 0/target 已满/被禁用的 provider），把任务路由到池内**当前有空闲槽位**的模型；指定了池内某个具体模型的任务先尝试自身模型，自身 provider 满了就**溢出**到池内其它有空位的模型。路由只发生在**派发新线程那一刻**；一旦线程启动，该会话就固定在这个 provider/model/threadId 上续跑到合格（不换模型、不压缩上下文）。被溢出过的任务会记住 `requestedModel`，`retry` 重新入队时恢复原始模型重新路由；`codex_orch_status` 的 `providers[*].free` 与 `pools` 可查看实时空闲槽位与池配置；`codex_orch_update_settings({pools:{...}})` 可在运行时整体替换池（`{}` 关闭）。
-- 会话一旦打通（rollout 中助手消息 + 工具调用 ≥ 1 轮）就被绑定到该任务，**必须在同一 threadId 上续跑到合格**：回合失败/中断 → 退避后对同一线程 `codex_send_turn`；回合完成但总轮数 < `minRounds`（默认 15）→ 同线程追加复核轮次（`followups`），直到 ≥ `minRounds` 才标记 `qualified`。只有 0 轮就失败的才允许换新线程重试（`maxZeroRoundRetries`，默认 6 次后 `skipped`）。
-- 换 API key 后旧线程续跑报 `invalid_vault_reference` 时自动作废旧线程并为同一任务重开新线程。
-- 状态持久化到 `CODEX_MCP_ORCH_STATE`（默认 `<workspaceRoot>/.codex-orchestrator/state.json`），MCP 重启后自动把 `active` 任务标记为待续跑并用原 threadId 恢复；`running` 标志也被持久化。`CODEX_MCP_ORCH_AUTOSTART=1` 强制启动时开启。
-- 模型可随时用 `codex_orch_status` / `codex_orch_list_tasks` 查看状态，用 `codex_orch_update_task`（`update` / `retry` / `cancel` / `remove` / `interrupt` / `move`）、`codex_orch_update_settings`（`minRounds` / `maxFollowups` / `maxZeroRoundRetries` / `spawnGapMs` / `targets` / `limits` / 提示词模板等）和 `codex_orch_reset` 修改状态；原有的线程级工具（`codex_read_thread` / `codex_send_turn` / `codex_interrupt_turn` 等）继续可用。
+- safety session blocked 直接 `fail`，避免重复 403。
+- 安全审核的暂停时间执行 `pause_provider`，支持 `暂停到 HH:MM`、绝对时间和 fallback 冷却。
+- `rotate_required` 执行 successor 交接。
+- `429`、并发冲突、5xx、网络超时使用带上限的 backoff，并尊重 Retry-After。
+- 自定义规则支持 `retry`、`retry_new_thread`、`fail`、`skip`、`cancel`、`pause_provider`、`handoff`、`handoff_or_fail` 和 `ignore`。
 
-| 环境变量 | 默认值 | 说明 |
-|---|---|---|
-| `CODEX_MCP_ORCH_STATE` | `<workspaceRoot>/.codex-orchestrator/state.json` | Orchestrator 状态文件路径 |
-| `CODEX_MCP_ORCH_AUTOSTART` | `0` | 设为 `1` 时 MCP 启动即开启编排循环（否则沿用状态文件里的 `running` 标志） |
-| `CODEX_MCP_PROVIDER_NOTES` | `""` | 追加到 MCP `initialize.instructions` 与相关工具描述中的 provider/会话规则文本 |
+## 自动交接
 
-## 工具列表（25 + 8 个编排工具）
+编排器会记录 API calls、assistant rounds 和有效输入令牌。有效输入令牌取 rollout 使用量、历史值和估算值的最大值。
 
-- **服务与模型**：`codex_server_status`、`codex_server_restart`、`codex_list_models`
-- **状态观测（只读 SQLite + 实时 app-server）**：`codex_fleet_status`、`codex_list_threads`、`codex_read_thread`、`codex_search_threads`
-- **线程生命周期**：`codex_spawn_thread`、`codex_resume_thread`、`codex_fork_thread`、`codex_set_thread_name`、`codex_update_thread_settings`、`codex_compact_thread`、`codex_archive_thread`、`codex_delete_thread`
-- **回合控制**：`codex_send_turn`、`codex_steer_turn`、`codex_interrupt_turn`
-- **批量 / 事件等待 / 队列 / 目标**：`codex_spawn_batch`、`codex_wait_events`、`codex_queue`、`codex_goal`
-- **审查 / 沙箱命令 / 底层透传**：`codex_review`、`codex_command_exec`、`codex_raw_rpc`
+达到告警比例时，任务在原线程发送策略组的 handoff prompt。这个回合完成后创建 successor。达到硬上限或收到 `X-Pirten-Handoff-Status: rotate_required` 时直接创建 successor。原任务状态为 `handed_off`，不会计入 qualified。
 
-## 注意事项
+Successor 使用相同的 cwd、模型池、任务 group 和 ownedPaths，并保存 `parentTaskId`。它的提示会先要求读取工作区根目录的 `HANDOFF.md`。文件不存在时会要求根据 git diff、提交和 PR 链接重建进度。
 
-- 请勿直接操作正在 Codex Desktop 中运行中的线程。服务端会以只读模式（`readOnly: true`）检查 `state_5.sqlite` 与 `turn_metadata_1.sqlite`，检测到外部活跃时默认拒绝操作（除非显式传入 `force=true`）。
-- `codex_compact_thread` 仅支持显式手动触发，因为部分上游中转服务在上下文压缩时可能返回 HTTP 400。
-- 服务退出时（stdin 关闭 / `SIGINT` / `SIGTERM`），会干净清理托管的 `codex` 子进程树（Windows 下通过 `taskkill /PID <pid> /T /F` 结束进程树）。
+普通任务仍保持 `minRounds=15` 的同线程 follow-up 逻辑。只有策略触发或错误规则触发交接时才创建新任务。
 
-## 开源协议
+## 任务结果、PR 和 scope
 
-本项目采用 [MIT + No Capture License (MITNC-1.1)](LICENSE)（`SPDX-License-Identifier: LicenseRef-MITNC-1.1`），属于 Source-Available 协议。详情请参阅 [the-shop/mitnc](https://github.com/the-shop/mitnc)。
+`codex_orch_add_tasks` 支持 `group` 和 `ownedPaths`。重叠 scope 会返回 warnings。设置 `orchestrator.rejectScopeConflicts=true` 后会拒绝入队。
 
+`codex_orch_status` 和 `codex_orch_list_tasks` 会显示 group、policyGroup、ownedPaths、parentTaskId、usage、handoff、结果摘要和 PR URLs。`list_tasks` 支持 status、provider、group、ids、search、limit 和 offset。
+
+每次 turn completion 都会合并 final message、摘要和 GitHub PR 链接。重试和 follow-up 不会丢失历史 PR。
+
+## LayerFS-inspired 工作区工具
+
+以下工具由 `src/workspace/layer-workspace.mjs` 提供。
+
+- `codex_workspace_create`
+- `codex_workspace_materialize`
+- `codex_workspace_write`
+- `codex_workspace_diff`
+- `codex_workspace_apply`
+- `codex_workspace_dispose`
+- `codex_workspace_verify`
+- `codex_workspace_scope_check`
+
+工作区使用 no-worktree COW 方式。ownedPaths 会复制成可写文件，其它文件尽量使用 reflink 或 hardlink 引用。写入引用文件时会自动 materialize。Windows 环境不依赖 FUSE，目录和文件操作由 Node.js 完成。硬链接和 base 目录的外部修改可能产生 base corruption warning，因此写入前 materialize 引用文件，并在提交前运行 verify。
+
+## 工具列表
+
+基础工具包括 `codex_server_status`、`codex_server_restart`、`codex_list_models`、`codex_fleet_status`、`codex_list_threads`、`codex_read_thread`、`codex_search_threads`、`codex_spawn_thread`、`codex_resume_thread`、`codex_send_turn`、`codex_steer_turn`、`codex_interrupt_turn`、`codex_fork_thread`、`codex_command_exec`、`codex_raw_rpc`、队列和 goal 工具。
+
+编排工具包括 `codex_orch_status`、`codex_orch_add_tasks`、`codex_orch_list_tasks`、`codex_orch_start`、`codex_orch_pause`、`codex_orch_update_task`、`codex_orch_update_settings` 和 `codex_orch_reset`。
+
+## 验证
+
+```powershell
+node --test tests/*.test.mjs
+node --check src/orchestrator/orchestrator.mjs
+```
+
+测试使用临时目录和 fake app-server client，不连接真实网络、不调用真实 Codex binary，也不写用户工作区的配置和状态。
+
+## 许可证
+
+Apache-2.0，详见 `LICENSE`。

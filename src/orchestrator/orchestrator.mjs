@@ -1,7 +1,13 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { getGuardConfig, evaluateModelPolicy } from '../guards.mjs';
+import { evaluateModelPolicy } from '../guards.mjs';
+import { ensureConfig, loadConfig, resolvePaths, updateConfig } from '../config/workspace-config.mjs';
+import { evaluateUsage, formatHandoffPrompt, formatSuccessorPrompt, resolvePolicyGroup } from '../policy/policy-groups.mjs';
+import { classifyError } from '../policy/error-policy.mjs';
+import { computeEffectiveUsage, parseHandoffHeader, parseRolloutFile } from './usage.mjs';
+import { extractResult, formatResultSummary, mergeTaskResult } from './results.mjs';
+import { findOwnedPathConflicts, normalizeOwnedPaths } from '../workspace/scope.mjs';
 
 /**
  * Async task orchestration for codex-orchestrator.
@@ -26,7 +32,7 @@ const DEFAULT_RESUME_PROMPT = (title) => `Your previous turn was cut off by a co
 First re-check the worktree state (git status --short, git log --oneline -3, git diff --stat) to see what you already implemented and committed. Finish what remains: complete the implementation, run verification (edge cases, compile/syntax checks, git diff --check), commit with a concise English message (no AI attribution), then reply with the concise report (files changed, verification commands + true results, commit hash, limitations).
 If you were interrupted during verification only, redo a thorough verification pass including at least three concrete edge cases relevant to the change and report real outputs. If you approach ~78 assistant/tool rounds or large context, write HANDOFF.md in the worktree root and stop.`;
 
-const TERMINAL = new Set(['qualified', 'skipped', 'failed', 'cancelled']);
+const TERMINAL = new Set(['qualified', 'skipped', 'failed', 'cancelled', 'handed_off']);
 
 function nowIso() { return new Date().toISOString(); }
 function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
@@ -44,6 +50,22 @@ function defaultSettings() {
     limits: {}, // provider prefix -> concurrency cap override (absent = CODEX_MCP_MODEL_CONCURRENCY_LIMITS)
     followupPrompt: '',
     resumePrompt: '',
+    defaultPolicyGroup: 'default',
+    providerPolicyGroups: {},
+    policyGroups: {},
+    rejectScopeConflicts: false,
+  };
+}
+
+function configSettings(config) {
+  const guards = config?.guards || {};
+  const orchestrator = config?.orchestrator || {};
+  return {
+    ...defaultSettings(),
+    ...orchestrator,
+    limits: { ...(guards.modelConcurrencyLimits || {}) },
+    pools: { ...(guards.modelPools || {}) },
+    policyGroups: config?.policyGroups || {},
   };
 }
 
@@ -51,17 +73,40 @@ export class Orchestrator {
   constructor({ client, callTool, stateFile, countRounds } = {}) {
     this.client = client;
     this.callTool = callTool;
+    this.workspaceRoot = resolvePaths().workspaceRoot;
     this.stateFile = stateFile || resolveStateFile();
+    this.config = ensureConfig({
+      workspaceRoot: this.workspaceRoot,
+      env: { ...process.env, ...(stateFile ? { CODEX_MCP_ORCH_STATE: stateFile } : {}) },
+    });
     this._countRoundsOverride = countRounds || null;
     this._rolloutCache = new Map();
     this._lastSeq = 0;
     this._lastActionAt = 0;
-    this._cooldown = {};
     this._loopAlive = false;
     this._loopPromise = null;
     this._saveTimer = null;
     this._chain = Promise.resolve();
+    this._providerErrorStreak = {};
+    this._cooldown = {};
     this.state = this._loadState();
+  }
+
+  _reloadConfig() {
+    this.config = loadConfig({ workspaceRoot: this.workspaceRoot, reload: true });
+    this.state.settings = configSettings(this.config);
+    return this.config;
+  }
+
+  _guardConfig() {
+    this._reloadConfig();
+    return { ...this.config.guards, workspaceRoot: this.workspaceRoot };
+  }
+
+  _policyFor(task) {
+    const resolved = resolvePolicyGroup(task?.provider || this.providerOf(task?.model), this.config || {});
+    task.policyGroup = resolved.name;
+    return resolved;
   }
 
   /* ------------------------------------------------------------------ */
@@ -79,7 +124,6 @@ export class Orchestrator {
     const base = {
       version: 1,
       running: false,
-      settings: defaultSettings(),
       tasks: [],
       stats: {},
       history: [],
@@ -87,7 +131,10 @@ export class Orchestrator {
       nextTaskId: 1,
     };
     const state = { ...base, ...(loaded || {}) };
-    state.settings = { ...defaultSettings(), ...(state.settings || {}) };
+    state.settings = configSettings(this.config);
+    if (loaded?.settings && !fs.existsSync(resolvePaths({ workspaceRoot: this.workspaceRoot }).configFile)) {
+      state.settings = { ...state.settings, ...loaded.settings };
+    }
     state.tasks = Array.isArray(state.tasks) ? state.tasks : [];
     state.stats = state.stats && typeof state.stats === 'object' ? state.stats : {};
     state.history = Array.isArray(state.history) ? state.history : [];
@@ -114,7 +161,9 @@ export class Orchestrator {
       const dir = path.dirname(this.stateFile);
       fs.mkdirSync(dir, { recursive: true });
       const tmp = `${this.stateFile}.tmp-${process.pid}`;
-      fs.writeFileSync(tmp, JSON.stringify(this.state, null, 2));
+      const persisted = { ...this.state };
+      delete persisted.settings;
+      fs.writeFileSync(tmp, JSON.stringify(persisted, null, 2));
       fs.renameSync(tmp, this.stateFile);
       try { this._knownMtime = fs.statSync(this.stateFile).mtimeMs; } catch {}
     } catch (err) {
@@ -139,11 +188,12 @@ export class Orchestrator {
     try {
       const disk = JSON.parse(fs.readFileSync(this.stateFile, 'utf8'));
       if (!disk || typeof disk !== 'object') return null;
-      disk.settings = { ...defaultSettings(), ...(disk.settings || {}) };
+      delete disk.settings;
       if (!Array.isArray(disk.tasks)) disk.tasks = [];
       if (!disk.stats || typeof disk.stats !== 'object') disk.stats = {};
       if (!Array.isArray(disk.history)) disk.history = [];
       if (!Array.isArray(disk.log)) disk.log = [];
+      disk.settings = configSettings(this.config);
       return disk;
     } catch {
       return null;
@@ -265,7 +315,7 @@ export class Orchestrator {
   /* ------------------------------------------------------------------ */
 
   providerOf(model) {
-    const cfg = getGuardConfig();
+    const cfg = this._guardConfig();
     const m = String(model || '').trim().toLowerCase();
     let best = null;
     let bestLen = -1;
@@ -282,8 +332,8 @@ export class Orchestrator {
   }
 
   providerCap(provider) {
-    const cfg = getGuardConfig();
-    const override = this.state.settings.limits?.[provider];
+    const cfg = this._guardConfig();
+    const override = cfg.modelConcurrencyLimits?.[provider];
     if (override !== undefined && override !== null && Number.isFinite(Number(override))) return Math.max(0, Math.trunc(Number(override)));
     const lower = String(provider).toLowerCase();
     for (const [prefix, cap] of Object.entries(cfg.modelConcurrencyLimits || {})) {
@@ -293,9 +343,8 @@ export class Orchestrator {
   }
 
   _pools() {
-    // Runtime settings.pools (set via updateSettings) fully replaces the env pools; an
-    // empty object disables routing pools. Absent/undefined falls back to CODEX_MCP_MODEL_POOLS.
-    const src = this.state.settings.pools !== undefined ? this.state.settings.pools : (getGuardConfig().modelPools || {});
+    // The workspace config is canonical. An empty object disables routing pools.
+    const src = this._guardConfig().modelPools || {};
     const out = {};
     for (const [name, models] of Object.entries(src || {})) {
       if (Array.isArray(models) && models.length) out[name] = models.slice();
@@ -314,7 +363,7 @@ export class Orchestrator {
    * Routing only happens at spawn time; an active task stays on its provider/model/thread.
    */
   _routeFor(task, now = Date.now()) {
-    const cfg = getGuardConfig();
+    const cfg = this._guardConfig();
     const pools = this._pools();
     const wanted = String(task.model || '').trim();
     const isAuto = !wanted || wanted === 'auto' || wanted === '*' || wanted.startsWith('pool:');
@@ -380,7 +429,7 @@ export class Orchestrator {
   }
 
   _targetFor(provider) {
-    const raw = this.state.settings.targets?.[provider];
+    const raw = this.config.orchestrator.targets?.[provider];
     const n = Number(raw);
     return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
   }
@@ -559,7 +608,8 @@ export class Orchestrator {
 
   _addTasks(list, { allowBlocked = false } = {}) {
     if (!Array.isArray(list) || list.length === 0) throw new Error('tasks must be a non-empty array');
-    const cfg = getGuardConfig();
+    this._reloadConfig();
+    const cfg = this._guardConfig();
     const added = [];
     for (const raw of list) {
       if (!raw || typeof raw !== 'object') throw new Error('each task must be an object');
@@ -570,15 +620,21 @@ export class Orchestrator {
       if (!pol.allowed && !allowBlocked) throw new Error(`task "${raw.title || '?'}" model denied: ${pol.reason}`);
       const id = `t-${this._nextTaskId()}`;
       const cwd = path.resolve(raw.cwd || cfg.workspaceRoot);
+      const ownedPaths = normalizeOwnedPaths(raw.ownedPaths || []);
       const task = {
         id,
         title: String(raw.title || prompt.split('\n')[0].slice(0, 60)).trim(),
         prompt,
         model,
+        originalModel: model,
         provider: this.providerOf(model),
         effort: raw.effort ? String(raw.effort) : '',
         cwd,
         name: raw.name ? String(raw.name) : '',
+        group: raw.group ? String(raw.group) : '',
+        ownedPaths,
+        parentTaskId: raw.parentTaskId ? String(raw.parentTaskId) : null,
+        policyGroup: resolvePolicyGroup(this.providerOf(model), this.config).name,
         status: 'pending',
         threadId: null,
         turnActive: false,
@@ -591,17 +647,36 @@ export class Orchestrator {
         qualifying: false,
         note: '',
         lastError: null,
+        lastErrorInfo: null,
         createdAt: nowIso(),
         updatedAt: nowIso(),
         startedAt: null,
         finishedAt: null,
+        usage: { apiCalls: 0, assistantRounds: 0, inputTokens: 0 },
+        result: null,
+        prUrls: [],
+        handoff: null,
+        handoffPending: false,
+        handoffTurn: false,
+        requestedModel: null,
       };
       this.state.tasks.push(task);
       added.push(task);
     }
+    const scopeTasks = this.state.tasks.filter((task) => !TERMINAL.has(task.status));
+    const warnings = findOwnedPathConflicts(scopeTasks);
+    if (warnings.length && this.config.orchestrator.rejectScopeConflicts) {
+      this.state.tasks = this.state.tasks.filter((task) => !added.includes(task));
+      throw new Error(`ownedPaths conflicts detected: ${JSON.stringify(warnings)}`);
+    }
     this._log(`added ${added.length} task(s): ${added.map((t) => `${t.id} ${t.title}`).join('; ').slice(0, 300)}`);
     this._save();
-    return added.map((t) => ({ id: t.id, title: t.title, provider: t.provider, model: t.model, cwd: t.cwd }));
+    const result = added.map((t) => ({
+      id: t.id, title: t.title, provider: t.provider, model: t.model, cwd: t.cwd,
+      group: t.group, ownedPaths: t.ownedPaths, policyGroup: t.policyGroup,
+    }));
+    result.warnings = warnings;
+    return result;
   }
 
   updateTask(args = {}) {
@@ -618,7 +693,7 @@ export class Orchestrator {
       if (args.title !== undefined) task.title = String(args.title);
       if (args.prompt !== undefined) task.prompt = String(args.prompt);
       if (args.model !== undefined) {
-        const cfg = getGuardConfig();
+        const cfg = this._guardConfig();
         const pol = evaluateModelPolicy(String(args.model), cfg);
         if (!pol.allowed) throw new Error(`Model denied: ${pol.reason}`);
         task.model = String(args.model);
@@ -628,7 +703,12 @@ export class Orchestrator {
       }
       if (args.effort !== undefined) task.effort = String(args.effort);
       if (args.cwd !== undefined) task.cwd = path.resolve(String(args.cwd));
+      if (args.group !== undefined) task.group = String(args.group || '');
+      if (args.ownedPaths !== undefined) task.ownedPaths = normalizeOwnedPaths(args.ownedPaths);
       if (args.note !== undefined) task.note = String(args.note);
+      if (args.group !== undefined || args.ownedPaths !== undefined) {
+        task.policyGroup = resolvePolicyGroup(task.provider, this.config).name;
+      }
       task.updatedAt = nowIso();
       this._log(`updated task ${id} (${task.title})`);
     } else if (action === 'retry') {
@@ -649,7 +729,14 @@ export class Orchestrator {
       task.rounds = null;
       task.qualifying = false;
       task.lastError = null;
+      task.lastErrorInfo = null;
       task.finishedAt = null;
+      task.handoff = null;
+      task.handoffPending = false;
+      task.handoffTurn = false;
+      task.result = null;
+      task.prUrls = [];
+      task.usage = { apiCalls: 0, assistantRounds: 0, inputTokens: 0 };
       if (args.prompt !== undefined) task.prompt = String(args.prompt);
       if (args.model !== undefined) { task.model = String(args.model); task.provider = this.providerOf(task.model); }
       if (args.cwd !== undefined) task.cwd = path.resolve(String(args.cwd));
@@ -707,49 +794,35 @@ export class Orchestrator {
   }
 
   _updateSettings(patch = {}) {
-    const s = this.state.settings;
     const intIn = (v, min, max) => Math.min(max, Math.max(min, Math.trunc(Number(v))));
-    if (patch.minRounds !== undefined) s.minRounds = intIn(patch.minRounds, 1, 100);
-    if (patch.maxFollowups !== undefined) s.maxFollowups = intIn(patch.maxFollowups, 0, 50);
-    if (patch.maxZeroRoundRetries !== undefined) s.maxZeroRoundRetries = intIn(patch.maxZeroRoundRetries, 1, 50);
-    if (patch.spawnGapMs !== undefined) s.spawnGapMs = intIn(patch.spawnGapMs, 0, 600000);
-    if (patch.taskPromptHeader !== undefined) s.taskPromptHeader = String(patch.taskPromptHeader || '');
-    if (patch.sandbox !== undefined) s.sandbox = String(patch.sandbox || '');
-    if (patch.approvalPolicy !== undefined) s.approvalPolicy = String(patch.approvalPolicy || '');
-    if (patch.followupPrompt !== undefined) s.followupPrompt = String(patch.followupPrompt || '');
-    if (patch.resumePrompt !== undefined) s.resumePrompt = String(patch.resumePrompt || '');
-    // targets/limits replace the whole map (predictable for callers: pass {} to clear).
-    if (patch.targets !== undefined) {
-      if (!patch.targets || typeof patch.targets !== 'object' || Array.isArray(patch.targets)) throw new Error('targets must be an object: { "<provider prefix>": <max qualifying sessions> }');
-      const out = {};
-      for (const [k, v] of Object.entries(patch.targets)) {
-        const n = Math.trunc(Number(v));
-        if (!Number.isFinite(n) || n < 0) throw new Error(`invalid target for ${k}`);
-        if (n > 0) out[k] = n;
+    const map = (value, name) => {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`${name} must be an object`);
+      return value;
+    };
+    updateConfig((config) => {
+      const orchestrator = config.orchestrator || (config.orchestrator = {});
+      const guards = config.guards || (config.guards = {});
+      for (const key of ['minRounds', 'maxFollowups', 'maxZeroRoundRetries', 'spawnGapMs']) {
+        if (patch[key] !== undefined) {
+          const bounds = {
+            minRounds: [1, 100], maxFollowups: [0, 50], maxZeroRoundRetries: [1, 50], spawnGapMs: [0, 600000],
+          }[key];
+          orchestrator[key] = intIn(patch[key], bounds[0], bounds[1]);
+        }
       }
-      s.targets = out;
-    }
-    if (patch.limits !== undefined) {
-      if (!patch.limits || typeof patch.limits !== 'object' || Array.isArray(patch.limits)) throw new Error('limits must be an object: { "<provider prefix>": <concurrency cap> }');
-      const out = {};
-      for (const [k, v] of Object.entries(patch.limits)) {
-        if (v === null || v === undefined || v === '') continue;
-        const n = Math.trunc(Number(v));
-        if (!Number.isFinite(n) || n < 0) throw new Error(`invalid limit for ${k}`);
-        out[k] = n;
+      for (const key of ['taskPromptHeader', 'sandbox', 'approvalPolicy', 'followupPrompt', 'resumePrompt']) {
+        if (patch[key] !== undefined) orchestrator[key] = String(patch[key] || '');
       }
-      s.limits = out;
-    }
-    if (patch.pools !== undefined) {
-      if (!patch.pools || typeof patch.pools !== 'object' || Array.isArray(patch.pools)) throw new Error('pools must be an object: { "<pool name>": ["modelA", "modelB"] }');
-      const out = {};
-      for (const [k, v] of Object.entries(patch.pools)) {
-        if (v === null || v === undefined) continue;
-        const list = (Array.isArray(v) ? v : String(v).split(/[|,]/)).map((m) => String(m).trim()).filter(Boolean);
-        if (list.length) out[k] = [...new Set(list)];
-      }
-      s.pools = out;
-    }
+      if (patch.targets !== undefined) orchestrator.targets = map(patch.targets, 'targets');
+      if (patch.limits !== undefined) guards.modelConcurrencyLimits = map(patch.limits, 'limits');
+      if (patch.pools !== undefined) guards.modelPools = map(patch.pools, 'pools');
+      if (patch.policyGroups !== undefined) config.policyGroups = map(patch.policyGroups, 'policyGroups');
+      if (patch.providerPolicyGroups !== undefined) orchestrator.providerPolicyGroups = map(patch.providerPolicyGroups, 'providerPolicyGroups');
+      if (patch.defaultPolicyGroup !== undefined) orchestrator.defaultPolicyGroup = String(patch.defaultPolicyGroup || 'default');
+      if (patch.rejectScopeConflicts !== undefined) orchestrator.rejectScopeConflicts = Boolean(patch.rejectScopeConflicts);
+      return config;
+    }, { workspaceRoot: this.workspaceRoot });
+    this._reloadConfig();
     this._log(`settings updated: ${Object.keys(patch).join(', ')}`);
     this._save();
     return this.getStatus({ includeTasks: false, logLines: 0 });
@@ -779,9 +852,44 @@ export class Orchestrator {
   /* status                                                              */
   /* ------------------------------------------------------------------ */
 
-  getStatus({ includeTasks = true, logLines = 20, historyLines = 12, taskLimit = 200 } = {}) {
+  _taskView(task, { includePrompt = false } = {}) {
+    return {
+      id: task.id, title: task.title, group: task.group || undefined, policyGroup: task.policyGroup || undefined,
+      ownedPaths: task.ownedPaths || [], parentTaskId: task.parentTaskId || undefined,
+      provider: task.provider, model: task.model, cwd: task.cwd, status: task.status,
+      threadId: task.threadId, rounds: task.rounds ? task.rounds.total : null, followups: task.followups,
+      qualifying: task.qualifying, note: task.note || undefined, lastError: task.lastError || undefined,
+      lastErrorInfo: task.lastErrorInfo || undefined,
+      usage: task.usage || undefined, handoff: task.handoff || undefined,
+      prUrls: task.prUrls || [], result: task.result ? {
+        status: task.result.status, finalMessagePreview: task.result.finalMessagePreview,
+        summaryLines: task.result.summaryLines, summary: formatResultSummary(task.result),
+      } : undefined,
+      createdAt: task.createdAt, updatedAt: task.updatedAt, finishedAt: task.finishedAt || undefined,
+      ...(includePrompt ? { prompt: task.prompt } : {}),
+    };
+  }
+
+  _filterTasks({ status, provider, group, ids, search } = {}) {
+    let list = this.state.tasks;
+    if (status) list = list.filter((t) => t.status === status);
+    if (provider) list = list.filter((t) => t.provider === provider);
+    if (group) list = list.filter((t) => t.group === group || t.policyGroup === group);
+    if (ids) {
+      const wanted = new Set((Array.isArray(ids) ? ids : String(ids).split(',')).map((id) => String(id).trim()).filter(Boolean));
+      list = list.filter((t) => wanted.has(t.id));
+    }
+    if (search) {
+      const query = String(search).toLowerCase();
+      list = list.filter((t) => [t.id, t.title, t.prompt, t.group, t.policyGroup, ...(t.prUrls || [])]
+        .filter(Boolean).join('\n').toLowerCase().includes(query));
+    }
+    return list;
+  }
+
+  getStatus({ includeTasks = true, logLines = 20, historyLines = 12, taskLimit = 200, status, group, ids, search } = {}) {
     this._refreshForRead();
-    const cfg = getGuardConfig();
+    const cfg = this._guardConfig();
     const providers = new Set([...Object.keys(cfg.modelConcurrencyLimits || {}), ...this.state.tasks.map((t) => t.provider), ...Object.keys(this.state.settings.limits || {}), ...Object.keys(this.state.stats)]);
     const perProvider = {};
     for (const p of providers) {
@@ -803,12 +911,16 @@ export class Orchestrator {
         cooldownMsRemaining: Math.max(0, (this._cooldown[p] || 0) - Date.now()),
       };
     }
-    const counts = { pending: 0, active: 0, qualified: 0, skipped: 0, failed: 0, cancelled: 0 };
+    const counts = { pending: 0, active: 0, qualified: 0, skipped: 0, failed: 0, cancelled: 0, handed_off: 0 };
     for (const t of this.state.tasks) counts[t.status] = (counts[t.status] || 0) + 1;
     const activeTasks = this._activeTasks().map((t) => ({
       id: t.id, title: t.title, provider: t.provider, model: t.model, cwd: t.cwd, threadId: t.threadId,
       turnActive: Boolean(t.turnActive), needsResume: Boolean(t.needsResume), followups: t.followups,
-      rounds: t.rounds ? t.rounds.total : null, zeroRoundRetries: t.zeroRoundRetries, note: t.note || undefined,
+      group: t.group || undefined, ownedPaths: t.ownedPaths || [], parentTaskId: t.parentTaskId || undefined,
+      policyGroup: t.policyGroup || undefined, rounds: t.rounds ? t.rounds.total : null,
+      usage: t.usage || undefined, handoff: t.handoff || undefined, prUrls: t.prUrls || [],
+      result: t.result ? { summary: formatResultSummary(t.result), finalMessagePreview: t.result.finalMessagePreview } : undefined,
+      lastErrorInfo: t.lastErrorInfo || undefined, zeroRoundRetries: t.zeroRoundRetries, note: t.note || undefined,
     }));
     const out = {
       running: Boolean(this.state.running),
@@ -818,6 +930,9 @@ export class Orchestrator {
       settings: this.state.settings,
       guards: { maxConcurrency: cfg.maxConcurrency, modelConcurrencyLimits: cfg.modelConcurrencyLimits, blockedModelPatterns: cfg.blockedModelPatterns },
       pools: this._pools(),
+      policyGroups: this.config.policyGroups,
+      providerPolicyGroups: this.config.orchestrator.providerPolicyGroups,
+      defaultPolicyGroup: this.config.orchestrator.defaultPolicyGroup,
       providers: perProvider,
       counts,
       activeTasks,
@@ -826,30 +941,18 @@ export class Orchestrator {
       log: this.state.log.slice(-logLines).map((l) => `${l.ts} ${l.msg}`),
     };
     if (includeTasks) {
-      out.tasks = this.state.tasks.slice(0, taskLimit).map((t) => ({
-        id: t.id, title: t.title, provider: t.provider, model: t.model, cwd: t.cwd, status: t.status,
-        threadId: t.threadId, rounds: t.rounds ? t.rounds.total : null, followups: t.followups,
-        qualifying: t.qualifying, note: t.note || undefined, lastError: t.lastError || undefined,
-        finishedAt: t.finishedAt || undefined,
-      }));
-      if (this.state.tasks.length > taskLimit) out.tasksTruncated = this.state.tasks.length - taskLimit;
+      const filtered = this._filterTasks({ status, group, ids, search });
+      out.tasks = filtered.slice(0, taskLimit).map((t) => this._taskView(t));
+      if (filtered.length > taskLimit) out.tasksTruncated = filtered.length - taskLimit;
     }
     return out;
   }
 
-  listTasks({ status, provider, limit = 50, offset = 0, includePrompt = false } = {}) {
+  listTasks({ status, provider, group, ids, search, limit = 50, offset = 0, includePrompt = false } = {}) {
     this._refreshForRead();
-    let list = this.state.tasks;
-    if (status) list = list.filter((t) => t.status === status);
-    if (provider) list = list.filter((t) => t.provider === provider);
+    const list = this._filterTasks({ status, provider, group, ids, search });
     const total = list.length;
-    const page = list.slice(offset, offset + limit).map((t) => ({
-      id: t.id, title: t.title, provider: t.provider, model: t.model, cwd: t.cwd, status: t.status,
-      threadId: t.threadId, rounds: t.rounds ? t.rounds.total : null, followups: t.followups,
-      qualifying: t.qualifying, note: t.note || undefined, lastError: t.lastError || undefined,
-      createdAt: t.createdAt, updatedAt: t.updatedAt, finishedAt: t.finishedAt || undefined,
-      ...(includePrompt ? { prompt: t.prompt } : {}),
-    }));
+    const page = list.slice(offset, offset + limit).map((t) => this._taskView(t, { includePrompt }));
     return { total, offset, limit, tasks: page };
   }
 
@@ -887,7 +990,7 @@ export class Orchestrator {
   _nextWakeMs() {
     if (!this.state.running) return 15000;
     const now = Date.now();
-    const gap = Math.max(0, this.state.settings.spawnGapMs ?? 3500);
+    const gap = Math.max(0, this.config.orchestrator.spawnGapMs ?? 3500);
     const gapLeft = Math.max(0, this._lastActionAt + gap - now);
     let soonest = Infinity;
     const consider = (provider, delayExtra = 0) => {
@@ -898,7 +1001,7 @@ export class Orchestrator {
       if (task.needsResume && !task.turnActive && task.threadId) consider(task.provider);
     }
     for (const task of this._pendingTasks()) {
-      if (this._activeTasks().length >= getGuardConfig().maxConcurrency) break;
+      if (this._activeTasks().length >= this._guardConfig().maxConcurrency) break;
       const route = this._routeFor(task, now);
       if (!route) continue;
       consider(route.provider);
@@ -926,20 +1029,218 @@ export class Orchestrator {
   }
 
   _followupPrompt(task) {
-    const custom = this.state.settings.followupPrompt;
+    const custom = this.config.orchestrator.followupPrompt;
     if (custom && custom.trim()) return custom.replaceAll('{{title}}', task.title);
     return DEFAULT_FOLLOWUP_PROMPT(task.title);
   }
 
   _resumePrompt(task) {
-    const custom = this.state.settings.resumePrompt;
+    if (task.handoffPending) return formatHandoffPrompt(this._policyFor(task).group, task);
+    const custom = this.config.orchestrator.resumePrompt;
     if (custom && custom.trim()) return custom.replaceAll('{{title}}', task.title);
     return DEFAULT_RESUME_PROMPT(task.title);
   }
 
   _composePrompt(task) {
-    const header = this.state.settings.taskPromptHeader || '';
+    const header = this.config.orchestrator.taskPromptHeader || '';
     return header ? `${header}\n\n${task.prompt}` : task.prompt;
+  }
+
+  _hasHandoffFile(task) {
+    return Boolean(task?.cwd && fs.existsSync(path.join(task.cwd, 'HANDOFF.md')));
+  }
+
+  _updateUsage(task, rounds) {
+    let parsed = task.threadId ? parseRolloutFile(this._findRollout(task.threadId)) : { found: false };
+    if (!parsed.found) {
+      parsed = {
+        assistant: rounds?.assistant || 0,
+        toolCalls: rounds?.calls || 0,
+        apiCalls: rounds?.calls || 0,
+        lastInputTokens: 0,
+      };
+    }
+    const estimatedInputTokens = Math.max(
+      Number(task.usage?.inputTokens) || 0,
+      Math.ceil(String(task.prompt || '').length / 4),
+    );
+    const usage = computeEffectiveUsage(parsed, {
+      previousInputTokens: task.usage?.inputTokens || 0,
+      estimatedInputTokens,
+    });
+    task.usage = {
+      apiCalls: usage.apiCalls,
+      assistantRounds: usage.assistantRounds,
+      inputTokens: usage.inputTokens,
+      toolCalls: usage.toolCalls,
+      totalRounds: usage.total,
+      lastInputTokens: parsed.lastInputTokens || 0,
+    };
+    return evaluateUsage(task.usage, this._policyFor(task).group);
+  }
+
+  _recordResult(task, ev, status, errorText) {
+    const extracted = extractResult({
+      finalMessage: ev?.data?.finalMessage || '',
+      status,
+      lastError: errorText || '',
+      repoUrl: task.repoUrl,
+    });
+    task.result = mergeTaskResult(task.result, extracted);
+    task.prUrls = task.result.prUrls || [];
+  }
+
+  _finishAsFailed(task, message, category = 'error') {
+    task.status = 'failed';
+    task.qualifying = false;
+    task.turnActive = false;
+    task.needsResume = false;
+    task.finishedAt = nowIso();
+    task.updatedAt = nowIso();
+    task.note = message;
+    this._stats(task.provider).failed += 1;
+    this._stats(task.provider).done += 1;
+    this._log(`failed ${task.id} '${task.title}' category=${category}: ${String(message).slice(0, 240)}`);
+  }
+
+  _handoffTask(task, reason, details = {}) {
+    if (task.status === 'handed_off') return this.state.tasks.find((candidate) => candidate.parentTaskId === task.id) || null;
+    const resolved = this._policyFor(task);
+    const successorModel = task.requestedModel || task.originalModel || task.model;
+    const successorProvider = this.providerOf(successorModel);
+    const successor = {
+      id: `t-${this._nextTaskId()}`,
+      title: task.title,
+      prompt: `${formatSuccessorPrompt(resolved.group, task)}\n${this._hasHandoffFile(task)
+        ? ''
+        : '如果 HANDOFF.md 不存在，请根据 git status、git diff、已有提交和 PR 链接重建进度后继续。'}`.trim(),
+      model: successorModel,
+      originalModel: successorModel,
+      provider: successorProvider,
+      effort: task.effort,
+      cwd: task.cwd,
+      name: task.name ? `${task.name}-successor` : '',
+      group: task.group || '',
+      ownedPaths: [...(task.ownedPaths || [])],
+      parentTaskId: task.id,
+      pool: task.pool || null,
+      policyGroup: task.policyGroup || resolvePolicyGroup(successorProvider, this.config).name,
+      status: 'pending',
+      threadId: null,
+      turnActive: false,
+      needsResume: false,
+      followups: 0,
+      zeroRoundRetries: 0,
+      spawnFailures: 0,
+      attempts: 0,
+      rounds: null,
+      qualifying: false,
+      note: `successor of ${task.id}`,
+      lastError: null,
+      lastErrorInfo: null,
+      createdAt: nowIso(),
+      updatedAt: nowIso(),
+      startedAt: null,
+      finishedAt: null,
+      usage: { apiCalls: 0, assistantRounds: 0, inputTokens: 0 },
+      result: null,
+      prUrls: [...(task.prUrls || [])],
+      handoff: null,
+      handoffPending: false,
+      handoffTurn: false,
+      requestedModel: null,
+    };
+    task.status = 'handed_off';
+    task.qualifying = false;
+    task.turnActive = false;
+    task.needsResume = false;
+    task.handoffPending = false;
+    task.handoffTurn = false;
+    task.handoff = {
+      reason,
+      at: nowIso(),
+      successorTaskId: successor.id,
+      policyGroup: resolved.name,
+      ...details,
+    };
+    task.finishedAt = nowIso();
+    task.updatedAt = nowIso();
+    task.note = `handed off to ${successor.id}: ${reason}`;
+    this._stats(task.provider).done += 1;
+    this.state.tasks.push(successor);
+    this._log(`handoff ${task.id} '${task.title}' -> ${successor.id}: ${reason}`);
+    this._save();
+    return successor;
+  }
+
+  _applyErrorDecision(task, error, phase, rounds = null) {
+    const resolved = this._policyFor(task);
+    const provider = task.provider;
+    const streak = (this._providerErrorStreak[provider] || 0) + 1;
+    this._providerErrorStreak[provider] = streak;
+    const decision = classifyError(error, resolved.group, {
+      providerErrorStreak: streak,
+      retryAfterMs: null,
+    });
+    const message = decision.input || String(error?.message || error || 'unknown error');
+    task.lastError = message.slice(0, 400);
+    task.lastErrorInfo = {
+      category: decision.category,
+      action: decision.action,
+      matchedRule: decision.matchedRule || null,
+      cooldownMs: decision.cooldownMs || decision.backoffMs || 0,
+    };
+    this._log(`${phase} error ${task.id} category=${decision.category} action=${decision.action}: ${message.slice(0, 220)}`);
+
+    if (decision.action === 'fail') {
+      this._finishAsFailed(task, message, decision.category);
+      return decision;
+    }
+    if (decision.action === 'skip') {
+      task.status = 'skipped';
+      task.turnActive = false;
+      task.needsResume = false;
+      task.finishedAt = nowIso();
+      task.note = `${decision.category}: ${message.slice(0, 200)}`;
+      this._stats(provider).failed += 1;
+      this._stats(provider).done += 1;
+      return decision;
+    }
+    if (decision.action === 'cancel') {
+      task.status = 'cancelled';
+      task.turnActive = false;
+      task.needsResume = false;
+      task.finishedAt = nowIso();
+      task.note = `${decision.category}: ${message.slice(0, 200)}`;
+      return decision;
+    }
+    if (decision.action === 'handoff' || (decision.action === 'handoff_or_fail' && resolved.group.autoHandoff && this._hasHandoffFile(task))) {
+      this._handoffTask(task, decision.category, { errorPolicy: task.lastErrorInfo });
+      return decision;
+    }
+    if (decision.action === 'handoff_or_fail') {
+      this._finishAsFailed(task, `${decision.category}: ${message.slice(0, 240)}`, decision.category);
+      return decision;
+    }
+    if (decision.action === 'pause_provider') {
+      this._cooldown[provider] = Math.max(this._cooldown[provider] || 0, decision.cooldownUntil || (Date.now() + decision.cooldownMs));
+    } else if (decision.shouldRetry) {
+      this._cooldown[provider] = Math.max(this._cooldown[provider] || 0, Date.now() + decision.backoffMs);
+    }
+    const totalRounds = rounds?.total || task.rounds?.total || 0;
+    if (decision.action === 'retry_new_thread' || totalRounds === 0) {
+      task.status = 'pending';
+      task.threadId = null;
+      task.needsResume = false;
+      task.followups = 0;
+      task.rounds = null;
+    } else {
+      task.status = 'active';
+      task.needsResume = true;
+    }
+    task.turnActive = false;
+    task.note = `${decision.category}: ${decision.action}, cooldown ${Math.ceil((decision.cooldownMs || decision.backoffMs || 0) / 1000)}s`;
+    return decision;
   }
 
   /**
@@ -949,7 +1250,7 @@ export class Orchestrator {
   async tick() {
     // Pick up mutations made by other MCP server processes (tool calls) since our last save.
     this._syncFromDiskIfChanged();
-    const cfg = getGuardConfig();
+    const cfg = this._guardConfig();
     const now = Date.now();
     let changed = false;
 
@@ -959,38 +1260,24 @@ export class Orchestrator {
       if (!this.state.running) continue;
       const provider = task.provider;
       if ((this._cooldown[provider] || 0) > now) continue;
-      if (now - this._lastActionAt < (this.state.settings.spawnGapMs ?? 3500)) break;
+      if (now - this._lastActionAt < (this.config.orchestrator.spawnGapMs ?? 3500)) break;
       if (!task.threadId) { task.status = 'pending'; task.needsResume = false; changed = true; continue; }
       const prompt = task.followups > 0 ? this._followupPrompt(task) : this._resumePrompt(task);
+      const handoffTurn = Boolean(task.handoffPending);
       this._lastActionAt = Date.now();
       try {
         await this.callTool('codex_send_turn', { threadId: task.threadId, prompt, wait: false, force: true });
         task.turnActive = true;
         task.needsResume = false;
+        task.handoffTurn = handoffTurn;
+        task.handoffPending = false;
         task.updatedAt = nowIso();
         task.note = '';
         this._log(`resume ${task.id} '${task.title}' -> ${task.threadId} followups=${task.followups}`);
         changed = true;
         break;
       } catch (err) {
-        const msg = String(err?.message || err);
-        if (/invalid_vault_reference|invalid vault/i.test(msg)) {
-          this._log(`dead thread ${task.id} '${task.title}' thread=${task.threadId}: history invalid on key -> new thread`);
-          task.threadId = null;
-          task.turnActive = false;
-          task.needsResume = false;
-          task.followups = 0;
-          task.status = 'pending';
-          task.note = 'history invalid after key change; will spawn a fresh thread';
-        } else if (/concurrency cap/i.test(msg)) {
-          this._cooldown[provider] = Date.now() + 8000;
-        } else if (/externally active|likely active/i.test(msg)) {
-          this._cooldown[provider] = Date.now() + 15000;
-        } else {
-          this._cooldown[provider] = Date.now() + 10000;
-          task.note = `resume failed: ${msg.slice(0, 160)}`;
-          this._log(`resume failed ${task.id}: ${msg.slice(0, 200)}`);
-        }
+        this._applyErrorDecision(task, err, 'resume', task.rounds);
         changed = true;
         break;
       }
@@ -1000,7 +1287,7 @@ export class Orchestrator {
     // is full spills over to another model of the same routing pool that has a free slot)
     for (const task of this._pendingTasks()) {
       if (!this.state.running) break;
-      if (Date.now() - this._lastActionAt < (this.state.settings.spawnGapMs ?? 3500)) break;
+      if (Date.now() - this._lastActionAt < (this.config.orchestrator.spawnGapMs ?? 3500)) break;
       if (this._activeTasks().length >= cfg.maxConcurrency) break;
       const route = this._routeFor(task, Date.now());
       if (!route) continue;
@@ -1017,6 +1304,9 @@ export class Orchestrator {
         task.updatedAt = nowIso();
         this._log(`route ${task.id} '${task.title}' ${previousModel} -> ${chosenModel} (${provider} pool=${route.pool || '-'} free=${cap - activeForProvider})`);
       }
+      task.originalModel ||= task.requestedModel || previousModel;
+      task.policyGroup = resolvePolicyGroup(provider, this.config).name;
+      task.pool = route.pool || task.pool || null;
 
       const slug = task.title.replace(/[^A-Za-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 24) || 'task';
       const name = task.name || `orch-${task.id}-${slug}`;
@@ -1028,8 +1318,8 @@ export class Orchestrator {
           model: chosenModel,
           ...(task.effort ? { effort: task.effort } : {}),
           cwd: task.cwd,
-          ...(this.state.settings.sandbox ? { sandbox: this.state.settings.sandbox } : {}),
-          ...(this.state.settings.approvalPolicy ? { approvalPolicy: this.state.settings.approvalPolicy } : {}),
+          ...(this.config.orchestrator.sandbox ? { sandbox: this.config.orchestrator.sandbox } : {}),
+          ...(this.config.orchestrator.approvalPolicy ? { approvalPolicy: this.config.orchestrator.approvalPolicy } : {}),
           wait: false,
         });
         const threadId = res?.threadId;
@@ -1038,6 +1328,7 @@ export class Orchestrator {
         task.status = 'active';
         task.turnActive = true;
         task.needsResume = false;
+        task.handoffTurn = false;
         task.followups = 0;
         task.attempts = (task.attempts || 0) + 1;
         task.startedAt = task.startedAt || nowIso();
@@ -1053,26 +1344,11 @@ export class Orchestrator {
           task.provider = this.providerOf(task.model);
           task.requestedModel = null;
         }
-        const msg = String(err?.message || err).slice(0, 300);
-        task.lastError = msg;
         task.spawnFailures = (task.spawnFailures || 0) + 1;
         task.updatedAt = nowIso();
-        this._log(`spawn failed ${task.id} '${task.title}': ${msg}`);
-        if (/concurrency cap/i.test(msg)) {
-          this._cooldown[provider] = Date.now() + 8000;
-        } else if (/model denied|blocked by/i.test(msg)) {
-          task.status = 'failed';
-          task.finishedAt = nowIso();
-          task.note = msg;
-          this._stats(provider).failed += 1;
-        } else {
-          this._cooldown[provider] = Date.now() + 15000;
-          if (task.spawnFailures >= 3) {
-            task.status = 'failed';
-            task.finishedAt = nowIso();
-            task.note = `spawn failed 3 times: ${msg}`;
-            this._stats(provider).failed += 1;
-          }
+        this._applyErrorDecision(task, err, 'spawn', null);
+        if (task.status === 'pending' && task.spawnFailures >= this.config.orchestrator.maxZeroRoundRetries) {
+          this._finishAsFailed(task, `spawn failed ${task.spawnFailures} times`, 'spawn_retry_limit');
         }
         changed = true;
         break;
@@ -1084,6 +1360,7 @@ export class Orchestrator {
 
   async onTurnCompleted(ev) {
     this._syncFromDiskIfChanged();
+    this._reloadConfig();
     const threadId = ev?.threadId;
     const task = this._findActiveByThread(threadId);
     if (!task || !task.turnActive) return;
@@ -1093,15 +1370,49 @@ export class Orchestrator {
     const status = ev?.data?.status || 'unknown';
     const err = this._extractError(ev, rounds);
     const provider = task.provider;
-    const settings = this.state.settings;
+    const settings = this.config.orchestrator;
     task.turnActive = false;
     task.rounds = { total: rounds.total, assistant: rounds.assistant, calls: rounds.calls };
     task.lastError = status === 'completed' ? null : (err || status);
     task.updatedAt = nowIso();
-    this._providerErrorStreak = this._providerErrorStreak || {};
+    this._recordResult(task, ev, status, err);
+    const usageDecision = this._updateUsage(task, rounds);
+    const handoffHeader = parseHandoffHeader(ev?.data?.headers || ev?.data?.error || ev?.data || ev);
 
     if (status === 'completed') {
       this._providerErrorStreak[provider] = 0;
+      if (task.handoffTurn) {
+        this._handoffTask(task, 'handoff_turn_completed', { usage: task.usage });
+        return;
+      }
+      if (handoffHeader === 'rotate_required' || usageDecision.status === 'rotate_required') {
+        if (this._policyFor(task).group.autoHandoff) {
+          this._handoffTask(task, handoffHeader === 'rotate_required' ? 'provider_rotate_required' : 'policy_limit_reached', {
+            usage: task.usage, policyStatus: usageDecision.status,
+          });
+        } else {
+          this._finishAsFailed(task, `rotation required but policy group ${task.policyGroup} disables autoHandoff`, 'auto_handoff_disabled');
+          this._save();
+        }
+        return;
+      }
+      if ((handoffHeader === 'warn' && this._policyFor(task).group.autoHandoff)
+        || (usageDecision.status === 'warn' && usageDecision.shouldHandoff)) {
+        task.handoffPending = true;
+        task.needsResume = true;
+        task.note = `handoff prompt queued (${handoffHeader === 'warn' ? 'provider warning' : usageDecision.warnings.join(', ')})`;
+        task.handoff = {
+          ...(task.handoff || {}),
+          status: 'queued',
+          reason: handoffHeader === 'warn' ? 'provider_warn' : 'policy_warn',
+          metrics: usageDecision.warnings,
+          usage: task.usage,
+          at: nowIso(),
+        };
+        this._log(`handoff prompt queued ${task.id} '${task.title}' reason=${task.handoff.reason}`);
+        this._save();
+        return;
+      }
       if (rounds.total >= settings.minRounds) {
         this._qualify(task, rounds, 'completed');
         return;
@@ -1125,52 +1436,35 @@ export class Orchestrator {
       return;
     }
 
-    // failed / interrupted
-    if (/invalid_vault_reference|invalid vault|历史消息引用无效/i.test(err)) {
-      this._log(`dead thread ${task.id} '${task.title}' thread=${threadId}: history invalid on key -> new thread`);
-      task.threadId = null;
-      task.needsResume = false;
-      task.followups = 0;
-      task.status = 'pending';
-      task.note = 'history invalid after key change; will spawn a fresh thread';
+    if (handoffHeader === 'rotate_required' || usageDecision.status === 'rotate_required') {
+      if (this._policyFor(task).group.autoHandoff) {
+        this._handoffTask(task, handoffHeader === 'rotate_required' ? 'provider_rotate_required' : 'policy_limit_reached', {
+          usage: task.usage, policyStatus: usageDecision.status,
+        });
+      } else {
+        this._finishAsFailed(task, `rotation required but policy group ${task.policyGroup} disables autoHandoff`, 'auto_handoff_disabled');
+        this._save();
+      }
+      return;
+    }
+    if (handoffHeader === 'warn' && this._policyFor(task).group.autoHandoff) {
+      task.handoffPending = true;
+      task.needsResume = true;
+      task.note = 'provider warning received, handoff prompt queued';
       this._save();
       return;
     }
-
-    const is429 = /429|Too Many Requests|rate limit/i.test(err) || /429|Too Many Requests/i.test(rounds.lastErr || '');
-    if (rounds.total > 0) {
-      // Session got going: it MUST be continued in the same thread until it qualifies.
-      task.needsResume = true;
-      let delay = 10000;
-      if (is429) {
-        this._providerErrorStreak[provider] = (this._providerErrorStreak[provider] || 0) + 1;
-        delay = Math.min(30000 * this._providerErrorStreak[provider], 300000);
-      }
-      this._cooldown[provider] = Date.now() + delay;
-      task.note = `turn ${status}; will resume same thread in ${Math.round(delay / 1000)}s`;
-      this._log(`continue ${task.id} '${task.title}' status=${status} rounds=${rounds.total} err='${err.slice(0, 100)}' -> resume in ${Math.round(delay / 1000)}s`);
-    } else {
-      // Never got going (0 rounds): replace with a fresh thread, bounded.
-      task.zeroRoundRetries = (task.zeroRoundRetries || 0) + 1;
-      let delay = 10000;
-      if (is429) {
-        this._providerErrorStreak[provider] = (this._providerErrorStreak[provider] || 0) + 1;
-        delay = Math.min(45000 * this._providerErrorStreak[provider], 300000);
-      }
-      this._cooldown[provider] = Date.now() + delay;
-      this._stats(provider).failed += 1;
-      if (task.zeroRoundRetries >= settings.maxZeroRoundRetries) {
-        task.status = 'skipped';
-        task.finishedAt = nowIso();
-        task.threadId = null;
-        task.note = `skipped after ${task.zeroRoundRetries} zero-round failures (last: ${status}: ${err.slice(0, 120)})`;
-        this._log(`giveup ${task.id} '${task.title}': ${task.note}`);
-      } else {
-        task.status = 'pending';
-        task.threadId = null;
-        task.note = `0-round failure (${status}); retry ${task.zeroRoundRetries}/${settings.maxZeroRoundRetries} in ${Math.round(delay / 1000)}s`;
-        this._log(`retry ${task.id} '${task.title}' status=${status} rounds=0 err='${err.slice(0, 100)}' attempt=${task.zeroRoundRetries} cooldown=${Math.round(delay / 1000)}s`);
-      }
+    task.zeroRoundRetries = rounds.total > 0 ? task.zeroRoundRetries : (task.zeroRoundRetries || 0) + 1;
+    this._applyErrorDecision(task, {
+      message: err || status,
+      headers: ev?.data?.headers || ev?.data?.error?.headers,
+      status: ev?.data?.statusCode || ev?.data?.error?.status,
+    }, 'turn', rounds);
+    if (task.status === 'pending' && rounds.total === 0 && task.zeroRoundRetries >= settings.maxZeroRoundRetries) {
+      task.status = 'skipped';
+      task.finishedAt = nowIso();
+      task.note = `skipped after ${task.zeroRoundRetries} zero-round failures`;
+      this._stats(provider).done += 1;
     }
     this._save();
   }
@@ -1208,12 +1502,16 @@ export class Orchestrator {
     return [
       def(
         'codex_orch_status',
-        'Show async orchestration state: running flag, per-provider caps/targets/qualifying stats, active tasks (threadId, rounds, followups), pending preview, recent history and log. Orchestrator runs inside the MCP server and auto-fills slots from the task queue.',
+         'Show async orchestration state, policy groups, configured error rules, per-provider caps/targets, usage, handoff metadata, results, PR URLs, and task filters. Orchestrator runs inside the MCP server and auto-fills slots from the task queue.',
         {
           includeTasks: { type: 'boolean', description: 'Include the task list (default true).' },
           logLines: { type: 'number', description: 'How many recent log lines to return (default 20).' },
           historyLines: { type: 'number', description: 'How many history entries to return (default 12).' },
           taskLimit: { type: 'number', description: 'Max tasks listed (default 200).' },
+           status: { type: 'string' },
+           group: { type: 'string' },
+           ids: { type: 'array', items: { type: 'string' } },
+           search: { type: 'string' },
         },
         [],
         async (args) => this.getStatus({
@@ -1221,11 +1519,12 @@ export class Orchestrator {
           logLines: args.logLines ?? 20,
           historyLines: args.historyLines ?? 12,
           taskLimit: args.taskLimit ?? 200,
+           status: args.status, group: args.group, ids: args.ids, search: args.search,
         })
       ),
       def(
         'codex_orch_add_tasks',
-        'Append tasks to the async orchestrator queue. Each task: {title, prompt, model?, effort?, cwd?, name?}. model can be a concrete model id, "pool:<name>" (auto-route to whichever provider of that routing pool has a free concurrency slot) or "auto" (any pool). Tasks pinned to a pool member spill over to the other free pool members when their own provider is full; routing is decided at spawn time only. Tasks run one turn at a time per slot; a started session is always carried to >= minRounds in the same thread before the next task in that provider pool starts.',
+         'Append tasks to the async orchestrator queue. Each task supports title, prompt, model, effort, cwd, name, optional group, and ownedPaths. Owned-path overlaps return warnings or are rejected when rejectScopeConflicts is enabled. A started session is carried to >= minRounds in the same thread for normal work. Policy groups can trigger automatic HANDOFF.md successor tasks.',
         {
           tasks: {
             type: 'array',
@@ -1238,6 +1537,8 @@ export class Orchestrator {
                 effort: { type: 'string' },
                 cwd: { type: 'string' },
                 name: { type: 'string' },
+                 group: { type: 'string' },
+                 ownedPaths: { type: 'array', items: { type: 'string' } },
               },
               required: ['title', 'prompt'],
               additionalProperties: false,
@@ -1249,15 +1550,18 @@ export class Orchestrator {
         async (args) => {
           const added = this.addTasks(args.tasks);
           const started = args.start ? this.start() : null;
-          return { added, running: Boolean(this.state.running), ...(started ? { status: { providers: started.providers, counts: started.counts } } : {}) };
+           return { added, warnings: added.warnings || [], running: Boolean(this.state.running), ...(started ? { status: { providers: started.providers, counts: started.counts } } : {}) };
         }
       ),
       def(
         'codex_orch_list_tasks',
-        'List orchestrator tasks with status, threadId, rounds, followups and notes. Filter by status/provider and paginate.',
+         'List orchestrator tasks with usage, policy group, owned paths, parentTaskId, handoff metadata, result summary, PR URLs, and filters by status/provider/group/ids/search.',
         {
-          status: { type: 'string', enum: ['pending', 'active', 'qualified', 'skipped', 'failed', 'cancelled'] },
+           status: { type: 'string', enum: ['pending', 'active', 'qualified', 'skipped', 'failed', 'cancelled', 'handed_off'] },
           provider: { type: 'string', description: 'Provider prefix, e.g. provider-a/' },
+           group: { type: 'string' },
+           ids: { type: 'array', items: { type: 'string' } },
+           search: { type: 'string' },
           limit: { type: 'number' },
           offset: { type: 'number' },
           includePrompt: { type: 'boolean' },
@@ -1281,7 +1585,7 @@ export class Orchestrator {
       ),
       def(
         'codex_orch_update_task',
-        'Inspect/modify a queued or finished orchestrator task: action=update (edit title/prompt/model/effort/cwd/note for non-active tasks), retry (requeue skipped/failed/cancelled/qualified as pending), cancel (mark cancelled and interrupt its thread), remove (delete non-active task), interrupt (interrupt the active turn), move (position first|back for pending tasks).',
+         'Inspect or modify a queued or finished task. Update supports title, prompt, model, effort, cwd, group, ownedPaths, and note for non-active tasks. Handoff tasks are terminal and never qualify.',
         {
           id: { type: 'string' },
           action: { type: 'string', enum: ['update', 'retry', 'cancel', 'remove', 'interrupt', 'move'] },
@@ -1291,6 +1595,8 @@ export class Orchestrator {
           effort: { type: 'string' },
           cwd: { type: 'string' },
           note: { type: 'string' },
+          group: { type: 'string' },
+          ownedPaths: { type: 'array', items: { type: 'string' } },
           position: { type: 'string', enum: ['first', 'back'] },
           interrupt: { type: 'boolean', description: 'For action=cancel: also interrupt the active thread (default true).' },
         },
@@ -1299,7 +1605,7 @@ export class Orchestrator {
       ),
       def(
         'codex_orch_update_settings',
-        'Change orchestrator rules at runtime: minRounds, maxFollowups, maxZeroRoundRetries, spawnGapMs, taskPromptHeader, sandbox, approvalPolicy, followupPrompt/resumePrompt (supports {{title}}), targets ({provider: max qualifying sessions; 0 clears}), limits ({provider: concurrency cap override; null clears}), pools ({pool name: [model ids]} auto-routing pools; replaces the whole map, {} clears).',
+         'Change workspace config atomically. Supports orchestrator limits, pools, policyGroups, providerPolicyGroups with prefix or wildcard matching, defaultPolicyGroup, custom errorPolicy rules, and rejectScopeConflicts. config.json is canonical and guards read it immediately across processes.',
         {
           minRounds: { type: 'number' },
           maxFollowups: { type: 'number' },
@@ -1313,6 +1619,10 @@ export class Orchestrator {
           targets: { type: 'object' },
           limits: { type: 'object' },
           pools: { type: 'object' },
+          policyGroups: { type: 'object' },
+          providerPolicyGroups: { type: 'object' },
+          defaultPolicyGroup: { type: 'string' },
+          rejectScopeConflicts: { type: 'boolean' },
         },
         [],
         async (args) => this.updateSettings(args)
@@ -1332,9 +1642,5 @@ export class Orchestrator {
 }
 
 export function resolveStateFile() {
-  if (process.env.CODEX_MCP_ORCH_STATE && process.env.CODEX_MCP_ORCH_STATE.trim()) {
-    return path.resolve(process.env.CODEX_MCP_ORCH_STATE.trim());
-  }
-  const cfg = getGuardConfig();
-  return path.join(cfg.workspaceRoot, '.codex-orchestrator', 'state.json');
+  return resolvePaths().stateFile;
 }
